@@ -1,0 +1,325 @@
+import Foundation
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+
+// Run with: ./build.sh --test
+
+let fm = FileManager.default
+let root = URL(fileURLWithPath: NSTemporaryDirectory())
+    .appendingPathComponent("imgmgr-test-\(UUID().uuidString)")
+try fm.createDirectory(at: root, withIntermediateDirectories: true)
+defer { try? fm.removeItem(at: root) }
+
+func dir(_ name: String) -> URL {
+    let u = root.appendingPathComponent(name)
+    try! fm.createDirectory(at: u, withIntermediateDirectories: true)
+    return u
+}
+
+@discardableResult
+func write(_ parent: URL, _ rel: String, _ body: String) -> URL {
+    let u = parent.appendingPathComponent(rel)
+    try! fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try! body.data(using: .utf8)!.write(to: u)
+    return u
+}
+
+func names(_ u: URL) -> [String] { Core.listFiles(u).map(\.rel).sorted() }
+
+func check(_ label: String, _ cond: @autoclosure () -> Bool) {
+    guard cond() else { print("FAIL: \(label)"); exit(1) }
+    print("  ok  \(label)")
+}
+
+// MARK: - Mode 1: merge
+
+do {
+    let src = dir("m/src"), dst = dir("m/dst")
+    write(src, "same.txt", "AAA")
+    write(src, "clash.txt", "SOURCE")
+    write(src, "new.txt", "NEW")
+    write(src, "nested/deep/photo.jpg", "PHOTO")
+    write(dst, "same.txt", "AAA")           // identical -> skip
+    write(dst, "clash.txt", "DEST")         // same name, different bytes -> (1)
+    write(dst, "keepme.txt", "PRECIOUS")    // must survive untouched
+
+    let r = try Core.merge(from: src, to: dst)
+    check("identical file skipped", r.skipped == 1)
+    check("clash renamed to '(1)'", fm.fileExists(atPath: dst.appendingPathComponent("clash (1).txt").path))
+    check("original dest bytes untouched",
+          try! String(contentsOf: dst.appendingPathComponent("clash.txt"), encoding: .utf8) == "DEST")
+    check("dest-only file survives", fm.fileExists(atPath: dst.appendingPathComponent("keepme.txt").path))
+    check("nested structure preserved",
+          fm.fileExists(atPath: dst.appendingPathComponent("nested/deep/photo.jpg").path))
+    check("source fully intact after merge",
+          names(src) == ["clash.txt", "nested/deep/photo.jpg", "new.txt", "same.txt"])
+
+    // The one that matters: re-running must be a no-op.
+    let before = names(dst)
+    let r2 = try Core.merge(from: src, to: dst)
+    check("second run copies nothing", r2.copied == 0)
+    check("second run skips everything", r2.skipped == 4)
+    check("second run leaves dest identical", names(dst) == before)
+
+    let r3 = try Core.merge(from: src, to: dst)
+    check("third run still a no-op", names(dst) == before && r3.copied == 0)
+}
+
+// Progress drives the ETA, so it has to track bytes, not file count: one 100KB
+// file among 20 tiny ones must own most of the bar.
+do {
+    let src = dir("prog/src"), dst = dir("prog/dst")
+    write(src, "0-big.bin", String(repeating: "x", count: 100_000))
+    for i in 1...20 { write(src, "\(i)-small.bin", "x") }
+
+    check("listFiles reports sizes", Core.listFiles(src).first { $0.rel == "0-big.bin" }?.size == 100_000)
+
+    var seen: [(Double, String)] = []
+    let r = try Core.merge(from: src, to: dst, progress: { seen.append(($0, $1)) })
+    check("all 21 files copied", r.copied == 21)
+    check("progress starts by announcing the scan", seen.first?.1 == Core.scanningLabel)
+    check("progress never goes backwards", zip(seen, seen.dropFirst()).allSatisfy { $0.0 <= $1.0 })
+    check("progress ends at 100%", seen.last?.0 == 1.0)
+    // The big file is copied first (sorted by name), so every later tick is
+    // already past 90% — that is the byte weighting doing its job.
+    let afterBig = seen.filter { $0.1.hasSuffix("small.bin") }
+    check("byte-weighted, not count-weighted", afterBig.allSatisfy { $0.0 > 0.9 })
+}
+
+do {
+    let src = dir("guard/src")
+    let inner = src.appendingPathComponent("inside")
+    try fm.createDirectory(at: inner, withIntermediateDirectories: true)
+    var threw = false
+    do { _ = try Core.merge(from: src, to: inner) } catch { threw = true }
+    check("refuses dest inside source", threw)
+}
+
+// Cancellation rides on `Task.isCancelled` read from synchronous code inside a
+// detached task — verify it actually reaches Core, and that it stops early
+// without touching the source.
+do {
+    let src = dir("cancel/src"), dst = dir("cancel/dst")
+    for i in 0..<400 { write(src, "f\(i).bin", String(repeating: "x", count: 20_000)) }
+    let job = Task.detached { () -> Core.Report in
+        (try? Core.merge(from: src, to: dst, isCancelled: { Task.isCancelled })) ?? Core.Report()
+    }
+    job.cancel()
+    let r = await job.value
+    check("cancel stops the copy", r.cancelled && r.copied < 400)
+    check("cancel leaves the source intact", Core.listFiles(src).count == 400)
+}
+
+// MARK: - Mode 2: organize
+
+do {
+    let src = dir("o/src")
+    write(src, "IMG_001.ARW", "RAW1")
+    write(src, "IMG_001.jpg", "JPG1")        // case-mixed pair must group
+    write(src, "IMG_002.JPG", "JPG2")        // lone jpg
+    write(src, "IMG_003.arw", "RAW3")        // lone raw
+    let dst = Core.cleanFolderURL(for: src)
+
+    let r = try Core.organize(source: src, dest: dst)
+    check("_clean is a sibling, not nested", !Core.isInside(dst, src))
+    check("clean folder named src_clean", dst.lastPathComponent == "src_clean")
+    check("pair keeps raw only, singles copied",
+          names(dst) == ["IMG_001.ARW", "IMG_002.JPG", "IMG_003.arw"])
+    check("group count", r.groups == 3)
+    check("source untouched",
+          names(src) == ["IMG_001.ARW", "IMG_001.jpg", "IMG_002.JPG", "IMG_003.arw"])
+
+    let r2 = try Core.organize(source: src, dest: dst)
+    check("organize re-run is a no-op", r2.copied == 0 && r2.skipped == 3)
+}
+
+// MARK: - Mode 3: resize
+
+/// Photo-like: smooth gradient plus fine grain, so it behaves the way a real
+/// camera file does under downscaling.
+func makeImage(_ url: URL, _ w: Int, _ h: Int, _ type: UTType, orientation: Int = 1) {
+    let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                        space: CGColorSpaceCreateDeviceRGB(),
+                        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    let px = ctx.data!.bindMemory(to: UInt8.self, capacity: ctx.bytesPerRow * h)
+    var seed: UInt64 = 0x2545F491
+    for y in 0..<h {
+        for x in 0..<w {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            let grain = Int(truncatingIfNeeded: seed >> 33) % 24
+            let o = y * ctx.bytesPerRow + x * 4
+            px[o]     = UInt8(clamping: x * 200 / w + grain)
+            px[o + 1] = UInt8(clamping: y * 200 / h + grain)
+            px[o + 2] = UInt8(clamping: (x + y) * 120 / (w + h) + grain)
+        }
+    }
+    let dest = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil)!
+    // The [CFString: Any] annotation matters: without it Swift infers
+    // [CFString: Double], orientation arrives as 6.0, and ImageIO drops it.
+    var props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.9]
+    if orientation != 1 { props[kCGImagePropertyOrientation] = orientation }
+    CGImageDestinationAddImage(dest, ctx.makeImage()!, props as CFDictionary)
+    _ = CGImageDestinationFinalize(dest)
+}
+
+do {
+    let d = dir("r")
+    let jpg = d.appendingPathComponent("photo.jpg")
+    makeImage(jpg, 1600, 900, .jpeg)
+
+    let m = Core.meta(of: jpg)!
+    check("meta reads pixel size", m.width == 1600 && m.height == 900)
+
+    let half = Core.encode(jpg, scale: 0.5)!
+    check("50% keeps aspect ratio", half.width == 800 && half.height == 450)
+    check("50% is smaller on disk", half.byteSize < m.byteSize)
+    check("jpeg stays jpeg", half.uti == UTType.jpeg.identifier)
+
+    let already = Core.fitToBytes(jpg, targetBytes: m.byteSize * 10)!
+    check("already under target -> untouched original",
+          already.byteSize == m.byteSize && already.width == 1600)
+
+    let shrunk = Core.fitToBytes(jpg, targetBytes: m.byteSize / 4)!
+    check("fitToBytes lands under target", shrunk.byteSize <= m.byteSize / 4)
+    check("fitToBytes keeps aspect ratio",
+          abs(Double(shrunk.width) / Double(shrunk.height) - 1600.0 / 900.0) < 0.02)
+
+    // PNG downscaling is not monotonic in file size (interpolation adds
+    // gradients PNG compresses badly). fitToBytes must still never overshoot.
+    let png = d.appendingPathComponent("shot.png")
+    makeImage(png, 1600, 900, .png)
+    let pm = Core.meta(of: png)!
+    let pngFit = Core.fitToBytes(png, targetBytes: pm.byteSize / 4)!
+    check("png stays png", Core.encode(png, scale: 0.5)!.uti == UTType.png.identifier)
+    check("png fit never overshoots target", pngFit.byteSize <= pm.byteSize / 4)
+
+    // A source already compressed harder than our default quality must not
+    // come back larger just because we re-encoded it.
+    let tight = d.appendingPathComponent("tight.jpg")
+    let big = Core.encode(jpg, scale: 1.0, quality: 0.35)!
+    try! big.data.write(to: tight)
+    for scale in [0.75, 0.5, 0.25] {
+        let e = Core.encode(tight, scale: scale)!
+        check("jpeg \(Int(scale * 100))% never grows", e.byteSize < Core.meta(of: tight)!.byteSize)
+    }
+
+    // The bug behind "리사이즈에 나오는 크기와 실제 파일이 다름": what the UI
+    // prints must be what the bytes actually contain, at the exact requested
+    // scale — no silent clamping anywhere in the encode path.
+    for scale in [1.0, 0.75, 0.5, 0.25] {
+        let e = Core.encode(jpg, scale: scale)!
+        let real = Core.dimensions(ofImageData: e.data)!
+        check("encode \(Int(scale * 100))% reports its real pixels",
+              real.0 == e.width && real.1 == e.height)
+        check("encode \(Int(scale * 100))% hits the exact target",
+              max(e.width, e.height) == Int((Double(max(m.width, m.height)) * scale).rounded()))
+    }
+    for target in [m.byteSize * 10, m.byteSize / 4] {
+        let e = Core.fitToBytes(jpg, targetBytes: target)!
+        let real = Core.dimensions(ofImageData: e.data)!
+        check("fitToBytes(\(target)) reports its real pixels", real.0 == e.width && real.1 == e.height)
+    }
+
+    // A portrait shot off a landscape sensor: EXIF orientation must survive the
+    // whole pipeline, and the reported size must stay the viewer-visible one.
+    let rot = d.appendingPathComponent("rot.jpg")
+    makeImage(rot, 1200, 800, .jpeg, orientation: 6)
+    let rm = Core.meta(of: rot)!
+    check("orientation applied to meta", rm.width == 800 && rm.height == 1200)
+    let rotHalf = Core.encode(rot, scale: 0.5)!
+    check("orientation kept through encode", rotHalf.width == 400 && rotHalf.height == 600)
+    check("orientation result matches its bytes",
+          Core.dimensions(ofImageData: rotHalf.data)! == (400, 600))
+
+    // Clipboard flavour: every result must convert to PNG, whatever it started as.
+    check("png flavour matches the result size",
+          Core.pngData(rotHalf.data).flatMap(Core.dimensions(ofImageData:))! == (400, 600))
+    let passthrough = Core.fitToBytes(rot, targetBytes: rm.byteSize * 10)!
+    check("png flavour bakes in orientation for pass-through originals",
+          Core.pngData(passthrough.data).flatMap(Core.dimensions(ofImageData:))! == (800, 1200))
+
+    check("raw excluded from resize", !Core.isSupportedImage(d.appendingPathComponent("a.ARW")))
+    check("png accepted", Core.isSupportedImage(png))
+    check("heic accepted", Core.isSupportedImage(d.appendingPathComponent("a.heic")))
+}
+
+// MARK: - clipaste-style clipboard paths
+
+do {
+    let d = dir("c")
+    let png = d.appendingPathComponent("shot-mst4296l.png")
+    makeImage(png, 40, 40, .png)
+
+    check("bare path", Core.normalizeToFileURL(png.path) == png)
+    check("trailing newline", Core.normalizeToFileURL(png.path + "\n") == png)
+    check("quoted", Core.normalizeToFileURL("\"\(png.path)\"") == png)
+    check("file:// url", Core.normalizeToFileURL("file://" + png.path) == png)
+    check("tilde expands", Core.normalizeToFileURL("~") != nil)
+    check("nonexistent path rejected", Core.normalizeToFileURL("/nope/nope.png") == nil)
+    check("plain text rejected", Core.normalizeToFileURL("hello world") == nil)
+}
+
+// MARK: - Mode 4: edit (ported from simple_edit/tests/editor.test.ts)
+
+do {
+    // Mosaic averages each 2px block by alpha weight, then writes only inside
+    // the capsule. Same fixture and expectation as the web editor's test.
+    var px: [UInt8] = [0, 0, 0, 255,  100, 0, 0, 255,  200, 0, 0, 255,  255, 0, 0, 255]
+    px.withUnsafeMutableBytes { raw in
+        Core.mosaicStroke(raw.baseAddress!, width: 4, height: 1, bytesPerRow: 16,
+                          from: CGPoint(x: 0, y: 0.5), to: CGPoint(x: 4, y: 0.5),
+                          brush: 4, block: 2)
+    }
+    check("mosaic block-averages each cell",
+          px == [50, 0, 0, 255,  50, 0, 0, 255,  228, 0, 0, 255,  228, 0, 0, 255])
+
+    // A crop handle drags past the image edge and the box grows with it.
+    check("crop handle extends past bounds",
+          Core.resizeCrop(handle: .se,
+                          startRect: CGRect(x: 0, y: 0, width: 100, height: 80),
+                          start: CGPoint(x: 100, y: 80), current: CGPoint(x: 140, y: 110),
+                          bounds: CGSize(width: 100, height: 80))
+            == CGRect(x: 0, y: 0, width: 140, height: 110))
+
+    // snap: a dragged edge just shy of the image border sticks exactly to it, so
+    // the opposite pair of sides can stay flush while you stretch the other axis.
+    check("crop se handle snaps to the image edge",
+          Core.resizeCrop(handle: .se,
+                          startRect: CGRect(x: 0, y: 0, width: 100, height: 80),
+                          start: CGPoint(x: 100, y: 80), current: CGPoint(x: 97, y: 77),
+                          bounds: CGSize(width: 100, height: 80), snap: 5)
+            == CGRect(x: 0, y: 0, width: 100, height: 80))
+
+    // snap also applies to a freshly drawn box (no handle) — the path behind
+    // "좌우가 정확히 안 맞아 살짝 늘어난다".
+    check("fresh crop box snaps both extents",
+          Core.resizeCrop(handle: nil,
+                          startRect: .zero,
+                          start: CGPoint(x: 3, y: 2), current: CGPoint(x: 96, y: 79),
+                          bounds: CGSize(width: 100, height: 80), snap: 5)
+            == CGRect(x: 0, y: 0, width: 100, height: 80))
+
+    // ⇧ aspect lock: an `e`-handle drag drives width; height follows the ratio,
+    // grown symmetrically from the box centre.
+    check("crop e handle keeps a locked aspect",
+          Core.resizeCrop(handle: .e,
+                          startRect: CGRect(x: 0, y: 0, width: 100, height: 80),
+                          start: CGPoint(x: 100, y: 40), current: CGPoint(x: 140, y: 40),
+                          bounds: CGSize(width: 400, height: 400), aspect: 1)
+            == CGRect(x: 0, y: -30, width: 140, height: 140))
+
+    // corner drag under aspect lock: width drives, the stationary corner holds.
+    check("crop se handle keeps a locked aspect from the corner",
+          Core.resizeCrop(handle: .se,
+                          startRect: CGRect(x: 0, y: 0, width: 100, height: 80),
+                          start: CGPoint(x: 100, y: 80), current: CGPoint(x: 200, y: 90),
+                          bounds: CGSize(width: 400, height: 400), aspect: 2)
+            == CGRect(x: 0, y: 0, width: 200, height: 100))
+
+    // Editing from a past point replaces the redo tail.
+    let h = Core.appendHistory(["열기", "칠하기", "크롭"], index: 0, "지우기", limit: 30)
+    check("history append drops the redo tail", h.entries == ["열기", "지우기"] && h.index == 1)
+}
+
+print("\nall tests passed")

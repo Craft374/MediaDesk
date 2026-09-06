@@ -1,0 +1,716 @@
+import Foundation
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+
+/// Pure logic. No SwiftUI, no AppKit — so `build.sh --test` can compile this
+/// file alone into a CLI and assert against real temp directories.
+///
+/// Hard rule for the whole file: nothing here ever deletes, moves, trashes or
+/// overwrites. Only `createDirectory` and `copyItem`.
+enum Core {
+
+    // MARK: - File helpers
+
+    static func fileSize(_ url: URL) -> Int? {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+    }
+
+    /// Byte-exact comparison; size mismatch short-circuits without reading.
+    static func sameContent(_ a: URL, _ b: URL) -> Bool {
+        guard let sa = fileSize(a), let sb = fileSize(b), sa == sb else { return false }
+        guard let ha = try? FileHandle(forReadingFrom: a),
+              let hb = try? FileHandle(forReadingFrom: b) else { return false }
+        defer { try? ha.close(); try? hb.close() }
+        while true {
+            let ca = (try? ha.read(upToCount: 1 << 20)) ?? nil
+            let cb = (try? hb.read(upToCount: 1 << 20)) ?? nil
+            if ca != cb { return false }
+            if ca?.isEmpty ?? true { return true }
+        }
+    }
+
+    static func isInside(_ child: URL, _ parent: URL) -> Bool {
+        let c = child.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        let p = parent.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        return c.count >= p.count && Array(c.prefix(p.count)) == p
+    }
+
+    enum Resolution: Equatable { case skip, copy(URL) }
+
+    /// Decides where a source file lands. Returns `.skip` when a byte-identical
+    /// file already sits under the preferred name *or any of its `(n)` variants*.
+    /// That "or any variant" is what makes a second run add zero files instead
+    /// of piling up `photo (1).jpg`, `photo (2).jpg`, …
+    static func resolveDestination(source: URL, preferred: URL) -> Resolution {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: preferred.path) { return .copy(preferred) }
+        if sameContent(source, preferred) { return .skip }
+
+        let dir = preferred.deletingLastPathComponent()
+        let base = preferred.deletingPathExtension().lastPathComponent
+        let ext = preferred.pathExtension
+        func candidate(_ suffix: String) -> URL {
+            dir.appendingPathComponent(ext.isEmpty ? "\(base) (\(suffix))" : "\(base) (\(suffix)).\(ext)")
+        }
+        for n in 1...9999 {
+            let c = candidate("\(n)")
+            if !fm.fileExists(atPath: c.path) { return .copy(c) }
+            if sameContent(source, c) { return .skip }
+        }
+        return .copy(candidate(UUID().uuidString))
+    }
+
+    /// Every regular file under `root`, with its path relative to `root` and its
+    /// byte size. Size rides along because progress is weighted by bytes, not
+    /// file count — a folder of 40MB raws and 2KB sidecars is wildly misreported
+    /// by "files done / files total".
+    /// Hidden files (.DS_Store included) are skipped.
+    static func listFiles(_ root: URL) -> [(url: URL, rel: String, size: Int)] {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
+        guard let e = fm.enumerator(at: root,
+                                    includingPropertiesForKeys: keys,
+                                    options: [.skipsHiddenFiles, .skipsPackageDescendants])
+        else { return [] }
+        let rootComponents = root.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        var out: [(url: URL, rel: String, size: Int)] = []
+        for case let u as URL in e {
+            let v = try? u.resourceValues(forKeys: Set(keys))
+            guard v?.isRegularFile == true else { continue }
+            let comps = u.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+            guard comps.count > rootComponents.count else { continue }
+            out.append((u, comps.dropFirst(rootComponents.count).joined(separator: "/"), v?.fileSize ?? 0))
+        }
+        return out.sorted { $0.rel < $1.rel }
+    }
+
+    // MARK: - Mode 1: merge
+
+    struct Report {
+        var copied = 0        // new files written (includes `renamed`)
+        var renamed = 0       // written under a "(n)" name
+        var skipped = 0       // identical file already there
+        var failed = 0
+        var groups = 0        // organize only
+        var errors: [String] = []
+        var cancelled = false
+    }
+
+    enum CoreError: LocalizedError {
+        case destinationInsideSource
+        case notADirectory
+
+        var errorDescription: String? {
+            switch self {
+            case .destinationInsideSource: return "붙여넣을 폴더가 이동할 폴더 안에 있거나 같은 폴더입니다."
+            case .notADirectory: return "폴더를 선택해 주세요."
+            }
+        }
+    }
+
+    static func merge(from source: URL, to dest: URL,
+                      progress: (Double, String) -> Void = { _, _ in },
+                      isCancelled: () -> Bool = { false }) throws -> Report {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: source.path, isDirectory: &isDir), isDir.boolValue,
+              fm.fileExists(atPath: dest.path, isDirectory: &isDir), isDir.boolValue
+        else { throw CoreError.notADirectory }
+        guard !isInside(dest, source) else { throw CoreError.destinationInsideSource }
+
+        // Enumerating an SD card is slow enough to look like a hang. Say so
+        // before it starts, not after.
+        progress(0, scanningLabel)
+        let files = listFiles(source)
+        return copyAll(files, into: dest, progress: progress, isCancelled: isCancelled)
+    }
+
+    // MARK: - Mode 2: organize
+
+    /// Calibration knob: extensions treated as "the raw original to keep".
+    static let rawExtensions: Set<String> = [
+        "arw", "cr2", "cr3", "nef", "nrw", "raf", "dng", "orf", "rw2", "pef", "srw", "erf", "3fr", "iiq", "srf"
+    ]
+
+    static func cleanFolderURL(for source: URL) -> URL {
+        source.deletingLastPathComponent()
+            .appendingPathComponent(source.lastPathComponent + "_clean")
+    }
+
+    /// Top-level only — the plain reading of the request. Groups files by
+    /// case-insensitive basename; a group holding a raw keeps only the raw,
+    /// otherwise every file in the group is copied as-is.
+    static func organize(source: URL, dest: URL,
+                         progress: (Double, String) -> Void = { _, _ in },
+                         isCancelled: () -> Bool = { false }) throws -> Report {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: source.path, isDirectory: &isDir), isDir.boolValue else {
+            throw CoreError.notADirectory
+        }
+        guard !isInside(dest, source) else { throw CoreError.destinationInsideSource }
+        try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+
+        progress(0, scanningLabel)
+        let entries = (try? fm.contentsOfDirectory(at: source,
+                                                   includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                                                   options: [.skipsHiddenFiles])) ?? []
+        var groups: [String: [URL]] = [:]
+        for u in entries where (try? u.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true {
+            groups[u.deletingPathExtension().lastPathComponent.lowercased(), default: []].append(u)
+        }
+        var picked: [(url: URL, rel: String, size: Int)] = []
+        for (_, group) in groups {
+            let raws = group.filter { rawExtensions.contains($0.pathExtension.lowercased()) }
+            for u in (raws.isEmpty ? group : raws) {
+                picked.append((u, u.lastPathComponent, fileSize(u) ?? 0))
+            }
+        }
+        picked.sort { $0.rel < $1.rel }
+
+        var report = copyAll(picked, into: dest, progress: progress, isCancelled: isCancelled)
+        report.groups = groups.count
+        return report
+    }
+
+    /// Shown while the folder is being enumerated, before any byte moves.
+    static let scanningLabel = "파일 목록 확인 중…"
+
+    private static func copyAll(_ files: [(url: URL, rel: String, size: Int)], into dest: URL,
+                                progress: (Double, String) -> Void,
+                                isCancelled: () -> Bool) -> Report {
+        let fm = FileManager.default
+        var report = Report()
+        // Weight by bytes so the bar tracks real work (and the ETA derived from
+        // it is honest). `max(size, 1)` keeps a folder of empty files moving.
+        let totalBytes = Double(max(files.reduce(0) { $0 + max($1.size, 1) }, 1))
+        var doneBytes = 0
+        var lastReported = -1.0
+        for f in files {
+            if isCancelled() { report.cancelled = true; break }
+            let p = Double(doneBytes) / totalBytes
+            if p - lastReported >= 0.002 {     // ~500 updates max, not 200k
+                lastReported = p
+                progress(p, f.rel)
+            }
+            doneBytes += max(f.size, 1)
+            let target = dest.appendingPathComponent(f.rel)
+            do {
+                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                switch resolveDestination(source: f.url, preferred: target) {
+                case .skip:
+                    report.skipped += 1
+                case .copy(let out):
+                    try fm.copyItem(at: f.url, to: out)
+                    report.copied += 1
+                    if out != target { report.renamed += 1 }
+                }
+            } catch {
+                report.failed += 1
+                report.errors.append("\(f.rel) — \(error.localizedDescription)")
+            }
+        }
+        progress(1, "")
+        return report
+    }
+
+    // MARK: - Mode 3: resize
+
+    struct ImageMeta: Equatable {
+        var width: Int
+        var height: Int
+        var byteSize: Int
+        var uti: String
+    }
+
+    static func isSupportedImage(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        guard !ext.isEmpty, !rawExtensions.contains(ext) else { return false }
+        guard let t = UTType(filenameExtension: ext) else { return false }
+        return t.conforms(to: .image)
+    }
+
+    /// Pixel size as a viewer will show it — EXIF orientation applied, so a
+    /// portrait shot from a 6000×4000 sensor reads 4000×6000.
+    private static func dimensions(_ p: [CFString: Any]) -> (Int, Int)? {
+        var w = p[kCGImagePropertyPixelWidth] as? Int ?? 0
+        var h = p[kCGImagePropertyPixelHeight] as? Int ?? 0
+        if let o = p[kCGImagePropertyOrientation] as? Int, o >= 5 { swap(&w, &h) }
+        return w > 0 && h > 0 ? (w, h) : nil
+    }
+
+    static func dimensions(ofImageData data: Data) -> (Int, Int)? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        else { return nil }
+        return dimensions(p)
+    }
+
+    static func meta(of url: URL) -> ImageMeta? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let (w, h) = dimensions(p)
+        else { return nil }
+        return ImageMeta(width: w, height: h,
+                         byteSize: fileSize(url) ?? 0,
+                         uti: (CGImageSourceGetType(src) as String?) ?? UTType.jpeg.identifier)
+    }
+
+    /// Decodes straight to the requested size — never decodes full-res first.
+    static func thumbnail(_ url: URL, maxPixel: Int) -> CGImage? {
+        CGImageSourceCreateWithURL(url as CFURL, nil).flatMap { thumbnail($0, maxPixel: maxPixel) }
+    }
+
+    /// Same, from bytes already in memory (a pasted screenshot).
+    static func thumbnail(data: Data, maxPixel: Int) -> CGImage? {
+        CGImageSourceCreateWithData(data as CFData, nil).flatMap { thumbnail($0, maxPixel: maxPixel) }
+    }
+
+    private static func thumbnail(_ src: CGImageSource, maxPixel: Int) -> CGImage? {
+        CGImageSourceCreateThumbnailAtIndex(src, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, maxPixel)
+        ] as CFDictionary)
+    }
+
+    /// Keeps the source format when ImageIO can write it, otherwise JPEG.
+    static func outputUTI(for uti: String) -> String {
+        let writable = (CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? []
+        return writable.contains(uti) ? uti : UTType.jpeg.identifier
+    }
+
+    struct Encoded {
+        var data: Data
+        var width: Int
+        var height: Int
+        var uti: String
+        var byteSize: Int { data.count }
+    }
+
+    static func isLossy(_ uti: String) -> Bool {
+        guard let t = UTType(uti) else { return false }
+        return t.conforms(to: .jpeg) || t.conforms(to: .heic) || t.conforms(to: .heif) || t.conforms(to: .webP)
+    }
+
+    private static func write(_ image: CGImage, uti: String, quality: Double) -> Encoded? {
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, uti as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        let data = out as Data
+        // Read the size back out of the bytes we just wrote, never from the
+        // input image. If an encoder ever clamps or resamples, the number the
+        // UI shows is still the number in the file.
+        let d = dimensions(ofImageData: data) ?? (image.width, image.height)
+        return Encoded(data: data, width: d.0, height: d.1, uti: uti)
+    }
+
+    /// ImageIO's thumbnail path is a request, not a contract — it can hand back
+    /// a smaller image than asked for. Redraw when it does, so "75%" is 75%.
+    private static func resized(_ img: CGImage, longSide: Int) -> CGImage {
+        let long = max(img.width, img.height)
+        guard long != longSide, long > 0 else { return img }
+        let s = Double(longSide) / Double(long)
+        let w = max(1, Int((Double(img.width) * s).rounded()))
+        let h = max(1, Int((Double(img.height) * s).rounded()))
+        let space = (img.colorSpace?.model == .rgb ? img.colorSpace : nil)
+            ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: space,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return img }
+        ctx.interpolationQuality = .high
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage() ?? img
+    }
+
+    static func encode(_ url: URL, scale: Double, quality: Double = 0.9) -> Encoded? {
+        guard let m = meta(of: url) else { return nil }
+        let target = max(1, Int((Double(max(m.width, m.height)) * min(max(scale, 0.001), 1)).rounded()))
+        guard let raw = thumbnail(url, maxPixel: target) else { return nil }
+        let img = resized(raw, longSide: target)
+        let uti = outputUTI(for: m.uti)
+        guard var best = write(img, uti: uti, quality: quality) else { return nil }
+
+        // Downscaling must never produce a bigger file. A source compressed
+        // harder than our default quality comes back larger at the same pixel
+        // count, so walk quality down until it doesn't — and no further, so a
+        // well-compressed source keeps its quality. Lossy formats only; PNG
+        // ignores the quality key.
+        guard scale < 1, m.byteSize > 0, isLossy(uti) else { return best }
+        var q = quality
+        while best.byteSize > m.byteSize, q > 0.3 {
+            q -= 0.1
+            guard let next = write(img, uti: uti, quality: q) else { break }
+            best = next
+        }
+        return best
+    }
+
+    /// Binary-searches scale to land at or under `targetBytes`.
+    /// Already small enough → returns the original bytes untouched (scale 1).
+    static func fitToBytes(_ url: URL, targetBytes: Int, quality: Double = 0.9,
+                           isCancelled: () -> Bool = { false }) -> Encoded? {
+        guard let m = meta(of: url) else { return nil }
+        if m.byteSize <= targetBytes, let d = try? Data(contentsOf: url) {
+            return Encoded(data: d, width: m.width, height: m.height, uti: m.uti)
+        }
+        if let full = encode(url, scale: 1, quality: quality), full.byteSize <= targetBytes { return full }
+
+        var lo = 0.02, hi = 1.0
+        var best: Encoded?
+        for _ in 0..<8 {
+            if isCancelled() { return best }
+            let mid = (lo + hi) / 2
+            guard let e = encode(url, scale: mid, quality: quality) else { break }
+            if e.byteSize <= targetBytes { best = e; lo = mid } else { hi = mid }
+        }
+        return best ?? encode(url, scale: 0.02, quality: quality)
+    }
+
+    /// A universally readable clipboard flavour. HEIC and WebP are barely
+    /// readable by anything when they are the *only* thing on the pasteboard,
+    /// which is what made "이미지 복사" silently do nothing for some sources.
+    /// Also bakes in EXIF orientation, so a pass-through original can't paste
+    /// sideways.
+    static func pngData(_ data: Data) -> Data? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let (w, h) = dimensions(p),
+              let img = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: max(w, h)
+              ] as CFDictionary)
+        else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil)
+        else { return nil }
+        CGImageDestinationAddImage(dest, img, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+
+    // MARK: - Clipboard text → file URL
+    //
+    // Screenshot tools (clipaste) put a bare path on the pasteboard as text,
+    // e.g. "/Users/me/.cache/clipaste/shot-mst4296l.png".
+
+    static func normalizeToFileURL(_ raw: String) -> URL? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.count >= 2, let f = s.first, let l = s.last, (f == "\"" && l == "\"") || (f == "'" && l == "'") {
+            s = String(s.dropFirst().dropLast())
+        }
+        if s.hasPrefix("file://") {
+            guard let u = URL(string: s) else { return nil }
+            s = u.path                      // URL already percent-decodes
+        }
+        s = (s as NSString).expandingTildeInPath
+        guard s.hasPrefix("/"), FileManager.default.fileExists(atPath: s) else { return nil }
+        return URL(fileURLWithPath: s)
+    }
+
+    // MARK: - Formatting
+
+    /// Decimal MB, matching what Finder shows.
+    static func formatBytes(_ n: Int) -> String {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        f.allowedUnits = [.useKB, .useMB, .useGB]
+        return f.string(fromByteCount: Int64(n))
+    }
+
+    static func formatETA(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "" }
+        let s = Int(seconds.rounded())
+        if s < 60 { return "약 \(max(s, 1))초 남음" }
+        if s < 3600 { return "약 \(s / 60)분 남음" }
+        return "약 \(s / 3600)시간 \((s % 3600) / 60)분 남음"
+    }
+
+    // MARK: - Mode 4: edit
+    //
+    // Pure geometry + pixel math ported from the web editor (Craft374/simple_edit,
+    // src/lib/editor.ts). Everything below stays on Foundation/CoreGraphics so the
+    // `--test` CLI keeps compiling this file alone. All rects/points are in
+    // y-down image space (canvas convention) — the one y-flip lives at the
+    // CGContext boundary in EditView.
+
+    /// Editing performance ceiling: per-pixel work is bounded to this long side.
+    static let maxEditDimension = 4096
+    /// A crop box can't be dragged smaller than this on either axis.
+    static let minCropSize = 24
+
+    enum CropHandle: String, CaseIterable {
+        case move, n, ne, e, se, s, sw, w, nw
+    }
+
+    static func normalizedRect(_ a: CGPoint, _ b: CGPoint) -> CGRect {
+        CGRect(x: min(a.x, b.x), y: min(a.y, b.y),
+               width: abs(b.x - a.x), height: abs(b.y - a.y))
+    }
+
+    /// Which part of the crop box a point grabs: one of the 8 handles, `.move`
+    /// for the interior, or nil outside. `hitSize` is the handle square's full
+    /// side, in image pixels.
+    static func cropHandle(at p: CGPoint, rect: CGRect, hitSize: CGFloat) -> CropHandle? {
+        let half = hitSize / 2
+        let anchors: [(CropHandle, CGPoint)] = [
+            (.nw, CGPoint(x: rect.minX, y: rect.minY)),
+            (.n,  CGPoint(x: rect.midX, y: rect.minY)),
+            (.ne, CGPoint(x: rect.maxX, y: rect.minY)),
+            (.e,  CGPoint(x: rect.maxX, y: rect.midY)),
+            (.se, CGPoint(x: rect.maxX, y: rect.maxY)),
+            (.s,  CGPoint(x: rect.midX, y: rect.maxY)),
+            (.sw, CGPoint(x: rect.minX, y: rect.maxY)),
+            (.w,  CGPoint(x: rect.minX, y: rect.midY)),
+        ]
+        for (h, pt) in anchors where abs(p.x - pt.x) <= half && abs(p.y - pt.y) <= half {
+            return h
+        }
+        return rect.contains(p) ? .move : nil
+    }
+
+    /// Port of `updateCropRect(..., allowOutside: true)`. Handles may drag the box
+    /// past the image edges to *grow* the canvas; only the min size and the
+    /// 4096px ceiling constrain it. `handle == nil` draws a fresh box from
+    /// `start`→`current`.
+    ///
+    /// `snap` (image px, 0 = off): a dragged edge landing within this distance of
+    /// an image border (0 or `bounds`) sticks exactly to it — so you can hold one
+    /// pair of sides flush while stretching the other. `aspect` (width / height,
+    /// nil = free): locks the box to that ratio, the dragged axis driving the
+    /// other; edge handles grow the other axis from the box centre, corner
+    /// handles from the stationary corner.
+    static func resizeCrop(handle: CropHandle?, startRect: CGRect,
+                           start: CGPoint, current: CGPoint,
+                           bounds: CGSize, snap: CGFloat = 0,
+                           aspect: CGFloat? = nil) -> CGRect {
+        let minW = min(CGFloat(minCropSize), bounds.width)
+        let minH = min(CGFloat(minCropSize), bounds.height)
+        let maxD = CGFloat(maxEditDimension)
+        let dx = current.x - start.x, dy = current.y - start.y
+        func stickX(_ v: CGFloat) -> CGFloat {
+            abs(v) <= snap ? 0 : (abs(v - bounds.width) <= snap ? bounds.width : v)
+        }
+        func stickY(_ v: CGFloat) -> CGFloat {
+            abs(v) <= snap ? 0 : (abs(v - bounds.height) <= snap ? bounds.height : v)
+        }
+
+        guard let handle else {
+            let x0 = stickX(min(start.x, current.x)), x1 = stickX(max(start.x, current.x))
+            let y0 = stickY(min(start.y, current.y)), y1 = stickY(max(start.y, current.y))
+            var w = (x1 - x0).clamped(minW, maxD)
+            var h = (y1 - y0).clamped(minH, maxD)
+            if let aspect, aspect > 0 { h = (w / aspect).clamped(minH, maxD); w = h * aspect }
+            return CGRect(x: current.x >= start.x ? x0 : x1 - w,
+                          y: current.y >= start.y ? y0 : y1 - h, width: w, height: h)
+        }
+        if handle == .move {
+            var x = startRect.minX + dx, y = startRect.minY + dy
+            x = stickX(x); x = stickX(x + startRect.width) - startRect.width
+            y = stickY(y); y = stickY(y + startRect.height) - startRect.height
+            return CGRect(x: x, y: y, width: startRect.width, height: startRect.height)
+        }
+        var left = startRect.minX, top = startRect.minY
+        var right = startRect.maxX, bottom = startRect.maxY
+        let name = handle.rawValue
+        // Snap the raw drag position first, THEN clamp — snapping after the clamp
+        // could push an edge back past the min-size / 4096px limit.
+        if name.contains("w") { left = stickX(startRect.minX + dx).clamped(right - maxD, right - minW) }
+        if name.contains("e") { right = stickX(startRect.maxX + dx).clamped(left + minW, left + maxD) }
+        if name.contains("n") { top = stickY(startRect.minY + dy).clamped(bottom - maxD, bottom - minH) }
+        if name.contains("s") { bottom = stickY(startRect.maxY + dy).clamped(top + minH, top + maxD) }
+
+        if let aspect, aspect > 0 {
+            let horiz = name.contains("e") || name.contains("w")
+            let vert = name.contains("n") || name.contains("s")
+            if horiz && !vert {
+                let cy = (top + bottom) / 2, nh = ((right - left) / aspect).clamped(minH, maxD)
+                top = cy - nh / 2; bottom = cy + nh / 2
+            } else if vert && !horiz {
+                let cx = (left + right) / 2, nw = ((bottom - top) * aspect).clamped(minW, maxD)
+                left = cx - nw / 2; right = cx + nw / 2
+            } else {
+                let nh = ((right - left) / aspect).clamped(minH, maxD)
+                if name.contains("n") { top = bottom - nh } else { bottom = top + nh }
+            }
+        }
+        return CGRect(x: left, y: top, width: right - left, height: bottom - top)
+    }
+
+    /// History timeline: drop any redo entries after `index`, append `entry`, and
+    /// cap to `limit` by dropping the oldest. Returns the new list and cursor.
+    static func appendHistory<T>(_ entries: [T], index: Int, _ entry: T,
+                                 limit: Int) -> (entries: [T], index: Int) {
+        let kept = index >= 0 ? Array(entries.prefix(index + 1)) : []
+        let next = Array((kept + [entry]).suffix(max(1, limit)))
+        return (next, next.count - 1)
+    }
+
+    /// Pixelates a capsule (thick segment `from`→`to`, radius = `brush`/2) in
+    /// place: each `block`×`block` cell is flattened to its alpha-weighted mean
+    /// colour, but only pixels inside the capsule are written. `source` supplies
+    /// the pixels to average (defaults to `pixels`) — pass the composite so a
+    /// layer mosaic reads through to what's visible, like the web editor.
+    /// Buffers are RGBA8, y-down, `bytesPerRow` bytes per row.
+    /// ponytail: O(capsule bbox) on the main actor; fine to Core.maxEditDimension
+    /// (4096px). Tile onto a worker if that stops being enough.
+    static func mosaicStroke(_ pixels: UnsafeMutableRawPointer,
+                             width: Int, height: Int, bytesPerRow: Int,
+                             from: CGPoint, to: CGPoint,
+                             brush: CGFloat, block: Int,
+                             source: UnsafeRawPointer? = nil) {
+        let blockSize = max(2, block)
+        let radius = brush / 2
+        let step = CGFloat(blockSize)
+        let left = max(0, Int(((min(from.x, to.x) - radius) / step).rounded(.down)) * blockSize)
+        let top = max(0, Int(((min(from.y, to.y) - radius) / step).rounded(.down)) * blockSize)
+        let right = min(width, Int(((max(from.x, to.x) + radius) / step).rounded(.up)) * blockSize)
+        let bottom = min(height, Int(((max(from.y, to.y) + radius) / step).rounded(.up)) * blockSize)
+        guard right > left, bottom > top else { return }
+
+        let dst = pixels.assumingMemoryBound(to: UInt8.self)
+        let src = (source ?? UnsafeRawPointer(pixels)).assumingMemoryBound(to: UInt8.self)
+        let segX = to.x - from.x, segY = to.y - from.y
+        let segLenSq = segX * segX + segY * segY
+        let radiusSq = radius * radius
+
+        var blockY = top
+        while blockY < bottom {
+            var blockX = left
+            while blockX < right {
+                let bRight = min(blockX + blockSize, right)
+                let bBottom = min(blockY + blockSize, bottom)
+                var r = 0.0, g = 0.0, b = 0.0, a = 0.0, count = 0.0
+                for y in blockY..<bBottom {
+                    let row = y * bytesPerRow
+                    for x in blockX..<bRight {
+                        let i = row + x * 4
+                        let pa = Double(src[i + 3])
+                        r += Double(src[i]) * pa
+                        g += Double(src[i + 1]) * pa
+                        b += Double(src[i + 2]) * pa
+                        a += pa
+                        count += 1
+                    }
+                }
+                let avgR = a != 0 ? (r / a).rounded() : 0
+                let avgG = a != 0 ? (g / a).rounded() : 0
+                let avgB = a != 0 ? (b / a).rounded() : 0
+                let avgA = count != 0 ? (a / count).rounded() : 0
+                for y in blockY..<bBottom {
+                    let row = y * bytesPerRow
+                    for x in blockX..<bRight {
+                        let px = CGFloat(x) + 0.5, py = CGFloat(y) + 0.5
+                        let progress = segLenSq != 0
+                            ? (((px - from.x) * segX + (py - from.y) * segY) / segLenSq).clamped(0, 1)
+                            : 0
+                        let nx = from.x + segX * progress
+                        let ny = from.y + segY * progress
+                        if (px - nx) * (px - nx) + (py - ny) * (py - ny) > radiusSq { continue }
+                        let i = row + x * 4
+                        dst[i]     = UInt8(max(0, min(255, avgR)))
+                        dst[i + 1] = UInt8(max(0, min(255, avgG)))
+                        dst[i + 2] = UInt8(max(0, min(255, avgB)))
+                        dst[i + 3] = UInt8(max(0, min(255, avgA)))
+                    }
+                }
+                blockX += blockSize
+            }
+            blockY += blockSize
+        }
+    }
+
+    // MARK: Metadata (native ImageIO, read + write-back)
+
+    struct MetaField: Equatable, Identifiable {
+        var key: String       // stable identifier, matches metaFieldSpecs
+        var label: String     // Korean display label
+        var value: String
+        var id: String { key }
+    }
+
+    /// The fields that round-trip through ImageIO in both PNG and JPEG output.
+    /// ceiling: ImageIO's PNG text chunks are a fixed keyword set, so the
+    /// arbitrary keywords the web editor allowed (iTXt) can't be written — this
+    /// curated list covers the common ones. `png`/`tiff`/`exif` are the CFString
+    /// keys inside each dictionary; nil = not representable in that container.
+    static let metaFieldSpecs: [(key: String, label: String,
+                                 png: CFString?, tiff: CFString?, exif: CFString?)] = [
+        ("Title",            "제목",       kCGImagePropertyPNGTitle,       kCGImagePropertyTIFFImageDescription, nil),
+        ("Author",           "작성자",     kCGImagePropertyPNGAuthor,      kCGImagePropertyTIFFArtist,           nil),
+        ("Description",      "설명",       kCGImagePropertyPNGDescription, nil,                                  nil),
+        ("Copyright",        "저작권",     kCGImagePropertyPNGCopyright,   kCGImagePropertyTIFFCopyright,        nil),
+        ("Software",         "소프트웨어",  kCGImagePropertyPNGSoftware,    kCGImagePropertyTIFFSoftware,         nil),
+        ("Make",             "제조사",     nil,                            kCGImagePropertyTIFFMake,             nil),
+        ("Model",            "모델",       nil,                            kCGImagePropertyTIFFModel,            nil),
+        ("DateTime",         "수정 날짜",   nil,                            kCGImagePropertyTIFFDateTime,         nil),
+        ("DateTimeOriginal", "촬영 날짜",   nil,                            nil,             kCGImagePropertyExifDateTimeOriginal),
+        ("UserComment",      "코멘트",     kCGImagePropertyPNGComment,     nil,             kCGImagePropertyExifUserComment),
+    ]
+
+    /// Keys from `metaFieldSpecs` that PNG output can actually store (the editor
+    /// only shows these; EXIF-only fields are dropped on save).
+    static let pngTextKeys: Set<String> = Set(metaFieldSpecs.filter { $0.png != nil }.map(\.key))
+
+    /// Reads the curated fields from image bytes. Always returns one entry per
+    /// spec (empty value when absent) so the editor can show every slot.
+    static func readMetadata(_ data: Data) -> [MetaField] {
+        let props = CGImageSourceCreateWithData(data as CFData, nil)
+            .flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] } ?? [:]
+        let png  = props[kCGImagePropertyPNGDictionary]  as? [CFString: Any] ?? [:]
+        let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+        return metaFieldSpecs.map { spec in
+            let raw = spec.png.flatMap { png[$0] }
+                ?? spec.tiff.flatMap { tiff[$0] }
+                ?? spec.exif.flatMap { exif[$0] }
+            let value: String
+            switch raw {
+            case let s as String: value = s
+            case let n as NSNumber: value = n.stringValue
+            default: value = ""
+            }
+            return MetaField(key: spec.key, label: spec.label, value: value)
+        }
+    }
+
+    /// Re-encodes `image` as PNG (`wantPNG`) or JPEG carrying exactly the
+    /// non-empty `fields` — anything not listed is dropped, which is the point
+    /// for screenshots. nil on encoder failure.
+    static func encodeWithMetadata(_ image: CGImage, wantPNG: Bool, quality: Double = 0.92,
+                                   fields: [MetaField]) -> Data? {
+        let uti = (wantPNG ? UTType.png : UTType.jpeg).identifier
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, uti as CFString, 1, nil) else { return nil }
+
+        var png: [CFString: Any] = [:], tiff: [CFString: Any] = [:], exif: [CFString: Any] = [:]
+        for field in fields {
+            let v = field.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !v.isEmpty, let spec = metaFieldSpecs.first(where: { $0.key == field.key }) else { continue }
+            if wantPNG {
+                if let k = spec.png { png[k] = v }
+            } else {
+                if let k = spec.tiff { tiff[k] = v }
+                if let k = spec.exif { exif[k] = v }
+            }
+        }
+        var props: [CFString: Any] = [:]
+        if !wantPNG { props[kCGImageDestinationLossyCompressionQuality] = quality }
+        if !png.isEmpty  { props[kCGImagePropertyPNGDictionary]  = png }
+        if !tiff.isEmpty { props[kCGImagePropertyTIFFDictionary] = tiff }
+        if !exif.isEmpty { props[kCGImagePropertyExifDictionary] = exif }
+
+        CGImageDestinationAddImage(dest, image, props as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+}
+
+private extension Comparable {
+    func clamped(_ lo: Self, _ hi: Self) -> Self { min(max(self, lo), hi) }
+}
