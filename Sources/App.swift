@@ -3,7 +3,7 @@ import AppKit
 import UniformTypeIdentifiers
 
 @main
-struct ImageManagerApp: App {
+struct MediaDeskApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 // MARK: - Shell
 
 enum Mode: String, CaseIterable, Identifiable {
-    case merge, organize, resize, edit
+    case merge, organize, resize, edit, video
     var id: Self { self }
     var title: String {
         switch self {
@@ -33,6 +33,7 @@ enum Mode: String, CaseIterable, Identifiable {
         case .organize: return "정리"
         case .resize: return "리사이즈"
         case .edit: return "편집"
+        case .video: return "영상"
         }
     }
 }
@@ -44,6 +45,7 @@ struct RootView: View {
     @State private var organizeModel = FolderJob()
     @State private var resizeModel = ResizeModel()
     @State private var editModel = EditModel()
+    @State private var videoModel = VideoModel()
 
     /// A merge/organize run keeps going while you work in another tab; this is
     /// the only thing that tells you so.
@@ -58,7 +60,7 @@ struct RootView: View {
             ZStack {
                 HStack(spacing: 8) {
                     AppLogo()
-                    Text("Image Manager")
+                    Text("MediaDesk")
                         .font(.system(size: 13, weight: .semibold))
                     Spacer(minLength: 0)
                     if let b = background {
@@ -79,7 +81,7 @@ struct RootView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 380)
+                .frame(width: 460)
             }
             .padding(.horizontal, 16)
             .padding(.top, 13)
@@ -93,6 +95,7 @@ struct RootView: View {
                 case .organize: OrganizeView(job: organizeModel)
                 case .resize:   ResizeView(model: resizeModel)
                 case .edit:     EditView(model: editModel)
+                case .video:    VideoView(model: videoModel)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -190,6 +193,24 @@ enum Panels {
         present(p) {
             guard let u = p.url else { return done(false) }
             done((try? data.write(to: u)) != nil)
+        }
+    }
+
+    /// Same panel, but the payload is an existing file (a video export that's
+    /// too big to want in memory as `Data` first).
+    static func save(fileAt src: URL, name: String, _ done: @escaping (Bool) -> Void) {
+        let p = NSSavePanel()
+        p.nameFieldStringValue = name
+        p.canCreateDirectories = true
+        if let t = UTType(filenameExtension: src.pathExtension) { p.allowedContentTypes = [t] }
+        present(p) {
+            guard let u = p.url else { return done(false) }
+            // ponytail: whole file through RAM. Stream with FileHandle if a
+            // multi-GB export ever bites. `Data.write` overwrites a picked file
+            // cleanly, and needs no delete first — which keeps this file clear
+            // of the destructive-call check in build.sh.
+            do { try Data(contentsOf: src).write(to: u); done(true) }
+            catch { done(false) }
         }
     }
 

@@ -1,5 +1,5 @@
 #!/bin/bash
-# ./build.sh          build ImageManager.app
+# ./build.sh          build MediaDesk.app
 # ./build.sh --test   compile Core + assertions into a CLI and run it
 # ./build.sh --run    build, then launch
 set -euo pipefail
@@ -12,7 +12,9 @@ SDK="$DEV/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
 [ -x "$SWIFTC" ] || { echo "Xcode toolchain not found. Install Xcode from the App Store."; exit 1; }
 
 TARGET="$(uname -m)-apple-macos14.0"
-FLAGS=(-sdk "$SDK" -target "$TARGET" -O)
+# AVKit: swiftc autolinks only the _AVKit_SwiftUI overlay, not AVKit itself —
+# without this the SwiftUI VideoPlayer aborts on missing superclass metadata.
+FLAGS=(-sdk "$SDK" -target "$TARGET" -O -framework AVKit)
 
 if [ "${1:-}" = "--test" ]; then
   # The 절대 삭제 금지 check: no destructive FileManager call may exist in app code.
@@ -25,11 +27,11 @@ if [ "${1:-}" = "--test" ]; then
   exec .build/tests
 fi
 
-APP="ImageManager.app"
+APP="MediaDesk.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-"$SWIFTC" "${FLAGS[@]}" -parse-as-library Sources/*.swift -o "$APP/Contents/MacOS/ImageManager"
+"$SWIFTC" "${FLAGS[@]}" -parse-as-library Sources/*.swift -o "$APP/Contents/MacOS/MediaDesk"
 
 ICON_SOURCE="Assets/AppIcon.svg"
 ICONSET=".build/AppIcon.iconset"
@@ -53,10 +55,10 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleName</key><string>Image Manager</string>
-  <key>CFBundleDisplayName</key><string>Image Manager</string>
-  <key>CFBundleExecutable</key><string>ImageManager</string>
-  <key>CFBundleIdentifier</key><string>local.imagemanager</string>
+  <key>CFBundleName</key><string>MediaDesk</string>
+  <key>CFBundleDisplayName</key><string>MediaDesk</string>
+  <key>CFBundleExecutable</key><string>MediaDesk</string>
+  <key>CFBundleIdentifier</key><string>local.mediadesk</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>

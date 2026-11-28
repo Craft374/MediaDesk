@@ -709,6 +709,230 @@ enum Core {
         guard CGImageDestinationFinalize(dest) else { return nil }
         return out as Data
     }
+
+    // MARK: - Mode 5: video (planning only)
+    //
+    // Everything here is plain arithmetic on value types so `build.sh --test`
+    // keeps compiling this file alone. AVFoundation lives in `Video.swift`: it
+    // probes a file into `VideoSpec`, then encodes whatever `VideoPlan` this
+    // solver hands back. No file ever gets deleted or overwritten by any of it.
+
+    static func isSupportedVideo(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        guard !ext.isEmpty, let t = UTType(filenameExtension: ext) else { return false }
+        return t.conforms(to: .movie) || t.conforms(to: .audiovisualContent)
+    }
+
+    /// Source facts, filled by the AVFoundation probe. Bitrates are bits/sec.
+    struct VideoSpec: Equatable {
+        var duration: Double
+        var width: Int
+        var height: Int
+        var fps: Double
+        var videoBitrate: Int
+        var audioBitrate: Int
+        var hasAudio: Bool
+        var isHEVC: Bool          // already efficient → the "efficiency" step is a no-op
+    }
+
+    /// The five knobs, in the order the request lists them by default.
+    enum ReductionStep: String, CaseIterable, Identifiable, Equatable {
+        case audioBitrate, efficiency, videoBitrate, resolution, fps
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .audioBitrate: return "오디오 비트레이트 낮추기"
+            case .efficiency:   return "인코딩 효율 개선 (HEVC)"
+            case .videoBitrate: return "영상 비트레이트 낮추기"
+            case .resolution:   return "해상도 낮추기"
+            case .fps:          return "FPS 낮추기"
+            }
+        }
+    }
+
+    /// A content type = which knob to sacrifice first + how far each may go.
+    struct ContentPreset: Identifiable, Equatable {
+        var id: String
+        var title: String
+        var detail: String
+        var order: [ReductionStep]
+        var minAudioBitrate: Int
+        var minVideoBitratePerMP: Int   // bits/sec per megapixel at 30fps
+        var minHeight: Int
+        var minFps: Double
+    }
+
+    static let defaultReductionOrder: [ReductionStep] =
+        [.audioBitrate, .efficiency, .videoBitrate, .resolution, .fps]
+
+    static let contentPresets: [ContentPreset] = [
+        ContentPreset(id: "general", title: "일반",
+                      detail: "균형 있게 줄입니다",
+                      order: defaultReductionOrder,
+                      minAudioBitrate: 96_000, minVideoBitratePerMP: 2_000_000,
+                      minHeight: 360, minFps: 24),
+        ContentPreset(id: "music", title: "음악·공연",
+                      detail: "오디오 품질을 최대한 지킵니다",
+                      order: [.efficiency, .videoBitrate, .resolution, .fps, .audioBitrate],
+                      minAudioBitrate: 192_000, minVideoBitratePerMP: 1_600_000,
+                      minHeight: 360, minFps: 24),
+        ContentPreset(id: "motion", title: "게임·빠른 움직임",
+                      detail: "화질과 프레임을 지키고 오디오·해상도부터 줄입니다",
+                      order: [.audioBitrate, .efficiency, .resolution, .videoBitrate, .fps],
+                      minAudioBitrate: 96_000, minVideoBitratePerMP: 3_500_000,
+                      minHeight: 480, minFps: 45),
+        ContentPreset(id: "screen", title: "화면 녹화·대화",
+                      detail: "해상도를 지키고 프레임·비트레이트부터 줄입니다",
+                      order: [.audioBitrate, .fps, .efficiency, .videoBitrate, .resolution],
+                      minAudioBitrate: 64_000, minVideoBitratePerMP: 1_200_000,
+                      minHeight: 480, minFps: 15),
+    ]
+
+    struct VideoPlan: Equatable {
+        var width: Int
+        var height: Int
+        var fps: Double
+        var videoBitrate: Int
+        var audioBitrate: Int
+        var useHEVC: Bool
+        var estimatedBytes: Int
+        var stepsApplied: [ReductionStep]
+        var hitFloor: Bool          // couldn't reach the target within the floors
+    }
+
+    /// Container overhead runs a couple percent; bias the estimate up so "land
+    /// under the target" stays true after muxing.
+    static func estimateVideoBytes(videoBitrate: Int, audioBitrate: Int, duration: Double) -> Int {
+        Int((Double(max(videoBitrate, 0) + max(audioBitrate, 0)) * duration / 8) * 1.02)
+    }
+
+    private static let heightLadder = [2160, 1440, 1080, 900, 720, 540, 480, 360, 270]
+    private static let fpsLadder: [Double] = [60, 50, 48, 30, 24, 20, 15]
+
+    private static func even(_ v: Int) -> Int { max(2, v - (v % 2)) }
+
+    /// Bitrate below which a given frame doesn't survive at all.
+    private static func videoFloor(width: Int, height: Int, fps: Double, perMP: Int) -> Int {
+        let mp = Double(width * height) / 1_000_000
+        return max(150_000, Int(Double(perMP) * mp * (max(fps, 1) / 30)))
+    }
+
+    /// Walks `preset.order`, taking each knob only as far as it needs to go to
+    /// land at or under `targetBytes`. Stops at the first order that gets there;
+    /// `hitFloor` says it ran out of room.
+    ///
+    /// ponytail: single-pass analytic estimate. The real encoder's ABR lands
+    /// within ~10%, so `Video.transcode` does one corrective pass if the
+    /// measured file overshoots. Good enough; a rate-control search per encode
+    /// would cost minutes.
+    static func planReduction(spec: VideoSpec, targetBytes: Int,
+                              order: [ReductionStep]? = nil,
+                              preset: ContentPreset = contentPresets[0]) -> VideoPlan {
+        let steps = order ?? preset.order
+        var w = spec.width, h = spec.height, fps = spec.fps
+        var vb = spec.videoBitrate, ab = spec.hasAudio ? spec.audioBitrate : 0
+        var hevc = spec.isHEVC
+        var applied: [ReductionStep] = []
+
+        let neededTotal = Int(Double(targetBytes) * 8 / max(spec.duration, 0.001) / 1.02)
+        func est() -> Int { estimateVideoBytes(videoBitrate: vb, audioBitrate: ab, duration: spec.duration) }
+        func floorVB() -> Int { videoFloor(width: w, height: h, fps: fps, perMP: preset.minVideoBitratePerMP) }
+        func clampVB() { vb = max(floorVB(), min(vb, max(neededTotal - ab, 0))) }
+
+        for step in steps where est() > targetBytes {
+            switch step {
+            case .audioBitrate:
+                guard ab > preset.minAudioBitrate else { break }
+                let next = max(preset.minAudioBitrate, min(ab, max(neededTotal - vb, 0)))
+                if next < ab { ab = next; applied.append(step) }
+
+            case .efficiency:
+                guard !hevc else { break }
+                hevc = true
+                vb = max(Int(Double(vb) * 0.65), min(vb, max(neededTotal - ab, 0)))
+                applied.append(step)
+
+            case .videoBitrate:
+                let next = clampedVB(current: vb, floor: floorVB(), needed: max(neededTotal - ab, 0))
+                if next < vb { vb = next; applied.append(step) }
+
+            case .resolution:
+                var changed = false
+                for cand in heightLadder where cand < h && cand >= preset.minHeight {
+                    h = cand
+                    w = even(Int((Double(spec.width) / Double(spec.height) * Double(h)).rounded()))
+                    clampVB()
+                    changed = true
+                    if est() <= targetBytes { break }
+                }
+                if changed { applied.append(step) }
+
+            case .fps:
+                var changed = false
+                for cand in fpsLadder where cand < fps && cand >= preset.minFps {
+                    fps = cand
+                    clampVB()
+                    changed = true
+                    if est() <= targetBytes { break }
+                }
+                if changed { applied.append(step) }
+            }
+        }
+
+        return VideoPlan(width: w, height: h, fps: fps, videoBitrate: vb, audioBitrate: ab,
+                         useHEVC: hevc, estimatedBytes: est(), stepsApplied: applied,
+                         hitFloor: est() > targetBytes)
+    }
+
+    private static func clampedVB(current: Int, floor: Int, needed: Int) -> Int {
+        max(floor, min(current, needed))
+    }
+
+    /// "값 직접 입력" mode: the user set every output number, we just report the
+    /// size it implies. Width follows the source aspect from the chosen height.
+    static func manualVideoPlan(spec: VideoSpec, height: Int, fps: Double,
+                                videoBitrate: Int, audioBitrate: Int, useHEVC: Bool) -> VideoPlan {
+        let h = even(max(2, height))
+        let w = even(Int((Double(spec.width) / Double(spec.height) * Double(h)).rounded()))
+        let ab = spec.hasAudio ? max(0, audioBitrate) : 0
+        return VideoPlan(width: w, height: h, fps: max(1, fps),
+                         videoBitrate: max(1, videoBitrate), audioBitrate: ab, useHEVC: useHEVC,
+                         estimatedBytes: estimateVideoBytes(videoBitrate: videoBitrate,
+                                                            audioBitrate: ab, duration: spec.duration),
+                         stepsApplied: [], hitFloor: false)
+    }
+
+    /// Mode 2 for video: scale the frame, scale the bitrate with the pixel
+    /// count, leave fps and audio alone. `scale` is a fraction of each side.
+    static func scaleVideoPlan(spec: VideoSpec, width: Int, height: Int) -> VideoPlan {
+        let w = even(max(2, width)), h = even(max(2, height))
+        let ratio = Double(w * h) / Double(max(spec.width * spec.height, 1))
+        let vb = max(150_000, Int(Double(spec.videoBitrate) * ratio))
+        let ab = spec.hasAudio ? spec.audioBitrate : 0
+        return VideoPlan(width: w, height: h, fps: spec.fps, videoBitrate: vb, audioBitrate: ab,
+                         useHEVC: spec.isHEVC,
+                         estimatedBytes: estimateVideoBytes(videoBitrate: vb, audioBitrate: ab,
+                                                            duration: spec.duration),
+                         stepsApplied: [], hitFloor: false)
+    }
+
+    /// Mode 3: trim keeps every encode setting, only the duration shrinks.
+    static func trimVideoPlan(spec: VideoSpec, start: Double, end: Double) -> VideoPlan {
+        let dur = max(0, min(end, spec.duration) - max(0, start))
+        let ab = spec.hasAudio ? spec.audioBitrate : 0
+        return VideoPlan(width: spec.width, height: spec.height, fps: spec.fps,
+                         videoBitrate: spec.videoBitrate, audioBitrate: ab, useHEVC: spec.isHEVC,
+                         estimatedBytes: estimateVideoBytes(videoBitrate: spec.videoBitrate,
+                                                            audioBitrate: ab, duration: dur),
+                         stepsApplied: [], hitFloor: false)
+    }
+
+    static func formatTimecode(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00.0" }
+        let total = Int(seconds * 10)
+        let tenths = total % 10, s = (total / 10) % 60, m = total / 600
+        return String(format: "%d:%02d.%d", m, s, tenths)
+    }
 }
 
 private extension Comparable {

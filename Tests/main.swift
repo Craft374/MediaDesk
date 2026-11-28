@@ -322,4 +322,115 @@ do {
     check("history append drops the redo tail", h.entries == ["열기", "지우기"] && h.index == 1)
 }
 
+// MARK: - Mode 5: video planning (pure — no AVFoundation, no fixtures)
+
+do {
+    let hd = Core.VideoSpec(duration: 60, width: 1920, height: 1080, fps: 30,
+                            videoBitrate: 8_000_000, audioBitrate: 128_000,
+                            hasAudio: true, isHEVC: false)
+
+    check("video isSupported by extension",
+          Core.isSupportedVideo(URL(fileURLWithPath: "/x/clip.mp4"))
+          && Core.isSupportedVideo(URL(fileURLWithPath: "/x/clip.MOV"))
+          && !Core.isSupportedVideo(URL(fileURLWithPath: "/x/photo.jpg")))
+
+    check("estimate scales with bitrate and duration",
+          Core.estimateVideoBytes(videoBitrate: 8_000_000, audioBitrate: 0, duration: 60)
+          == Int(8_000_000.0 * 60 / 8 * 1.02))
+
+    // Already under target -> nothing touched.
+    let roomy = Core.planReduction(spec: hd, targetBytes: 200_000_000)
+    check("plan leaves an already-small file alone",
+          roomy.width == 1920 && roomy.height == 1080 && roomy.fps == 30
+          && roomy.videoBitrate == 8_000_000 && roomy.stepsApplied.isEmpty && !roomy.hitFloor)
+
+    // Real reduction: must land at or under the target.
+    let fit20 = Core.planReduction(spec: hd, targetBytes: 20_000_000)
+    check("plan lands under the target", fit20.estimatedBytes <= 20_000_000)
+    check("plan reports what it changed", !fit20.stepsApplied.isEmpty)
+    check("default order hits audio before resolution",
+          (fit20.stepsApplied.firstIndex(of: .audioBitrate) ?? 99)
+          < (fit20.stepsApplied.firstIndex(of: .resolution) ?? 100))
+
+    // A gentle target should be reachable without dropping resolution or fps.
+    let fit40 = Core.planReduction(spec: hd, targetBytes: 40_000_000)
+    check("gentle target keeps resolution and fps",
+          fit40.width == 1920 && fit40.fps == 30 && fit40.estimatedBytes <= 40_000_000)
+
+    // Motion preset guards fps and resolution: a 60fps game clip squeezed hard
+    // must still stay at/above the preset's floors, cutting elsewhere first.
+    let game = Core.VideoSpec(duration: 120, width: 2560, height: 1440, fps: 60,
+                              videoBitrate: 20_000_000, audioBitrate: 160_000,
+                              hasAudio: true, isHEVC: false)
+    let motion = Core.contentPresets.first { $0.id == "motion" }!
+    let motionFit = Core.planReduction(spec: game, targetBytes: 25_000_000, preset: motion)
+    check("motion preset never drops below its fps floor", motionFit.fps >= motion.minFps)
+    check("motion preset never drops below its height floor", motionFit.height >= motion.minHeight)
+    // Its floors are deliberately aggressive — an impossible-for-it target must
+    // surface as hitFloor rather than a trashed clip.
+    check("motion preset reports it couldn't reach a too-tight target", motionFit.hitFloor)
+    let motionFitEasy = Core.planReduction(spec: game, targetBytes: 60_000_000, preset: motion)
+    check("motion preset lands under a target its floors allow",
+          motionFitEasy.estimatedBytes <= 60_000_000 && !motionFitEasy.hitFloor
+          && motionFitEasy.fps >= motion.minFps && motionFitEasy.height >= motion.minHeight)
+
+    // Music preset touches audio only as a last resort, and not below its floor.
+    let concert = Core.VideoSpec(duration: 180, width: 1920, height: 1080, fps: 30,
+                                 videoBitrate: 10_000_000, audioBitrate: 320_000,
+                                 hasAudio: true, isHEVC: false)
+    let music = Core.contentPresets.first { $0.id == "music" }!
+    let musicFit = Core.planReduction(spec: concert, targetBytes: 15_000_000, preset: music)
+    check("music preset never takes audio below its floor",
+          musicFit.audioBitrate >= music.minAudioBitrate)
+    check("music preset cuts audio only after everything else",
+          !musicFit.stepsApplied.contains(.audioBitrate)
+          || musicFit.stepsApplied.last == .audioBitrate)
+    let generalFit = Core.planReduction(spec: concert, targetBytes: 15_000_000)
+    check("general preset sacrifices audio far sooner than music does",
+          generalFit.audioBitrate < musicFit.audioBitrate)
+
+    // Impossible target -> hitFloor, still returns a best-effort plan.
+    let impossible = Core.planReduction(spec: hd, targetBytes: 100_000)
+    check("impossible target sets hitFloor", impossible.hitFloor)
+    check("impossible target still shrank everything it could",
+          impossible.width < 1920 && impossible.fps < 30)
+
+    // Custom order: resolution first means the box shrinks before audio is touched.
+    let resFirst = Core.planReduction(spec: hd, targetBytes: 20_000_000,
+                                      order: [.resolution, .efficiency, .videoBitrate, .fps, .audioBitrate])
+    check("custom order drops resolution first",
+          resFirst.stepsApplied.first == .resolution && resFirst.estimatedBytes <= 20_000_000)
+
+    // Manual plan: values pass straight through, width follows the aspect.
+    let manual = Core.manualVideoPlan(spec: hd, height: 720, fps: 24,
+                                      videoBitrate: 2_000_000, audioBitrate: 96_000, useHEVC: true)
+    check("manual plan keeps the given numbers",
+          manual.height == 720 && manual.width == 1280 && manual.fps == 24
+          && manual.videoBitrate == 2_000_000 && manual.useHEVC)
+
+    // Scale plan: half the sides -> quarter the pixels -> bitrate drops with them.
+    let scaled = Core.scaleVideoPlan(spec: hd, width: 960, height: 540)
+    check("scale plan keeps fps and audio", scaled.fps == 30 && scaled.audioBitrate == 128_000)
+    check("scale plan cuts bitrate with pixel count", scaled.videoBitrate < hd.videoBitrate / 3)
+
+    // Trim plan: same encode settings, shorter duration -> proportionally smaller.
+    let trimmed = Core.trimVideoPlan(spec: hd, start: 10, end: 40)
+    check("trim plan keeps encode settings",
+          trimmed.videoBitrate == 8_000_000 && trimmed.width == 1920)
+    check("trim plan estimate follows the shorter length",
+          trimmed.estimatedBytes == Core.estimateVideoBytes(videoBitrate: 8_000_000,
+                                                            audioBitrate: 128_000, duration: 30))
+
+    // A source with no audio: audio knobs are inert.
+    let silent = Core.VideoSpec(duration: 30, width: 1280, height: 720, fps: 60,
+                                videoBitrate: 6_000_000, audioBitrate: 0,
+                                hasAudio: false, isHEVC: false)
+    let silentFit = Core.planReduction(spec: silent, targetBytes: 5_000_000)
+    check("no-audio source never invents an audio bitrate", silentFit.audioBitrate == 0)
+    check("no-audio source still lands under target", silentFit.estimatedBytes <= 5_000_000)
+
+    check("timecode formats mm:ss.t",
+          Core.formatTimecode(0) == "0:00.0" && Core.formatTimecode(75.4) == "1:15.4")
+}
+
 print("\nall tests passed")

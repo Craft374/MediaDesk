@@ -1,11 +1,11 @@
-# Image Manager
+# MediaDesk
 
-macOS 네이티브 앱 (SwiftUI). 병합 · 정리 · 리사이즈 세 가지 모드.
+macOS 네이티브 앱 (SwiftUI). 병합 · 정리 · 리사이즈 · 편집 · 영상 다섯 가지 모드.
 
 ```sh
-./build.sh          # ImageManager.app 빌드
+./build.sh          # MediaDesk.app 빌드
 ./build.sh --run    # 빌드 후 실행
-./build.sh --test   # 로직 검증 (실제 임시 폴더 대상, 63개 assert)
+./build.sh --test   # 로직 검증 (실제 임시 폴더 대상, 86개 assert)
 ```
 
 Xcode(App Store)만 있으면 됩니다. `xcode-select` 설정은 건드리지 않고 Xcode 툴체인을 직접 씁니다.
@@ -38,10 +38,42 @@ Xcode(App Store)만 있으면 됩니다. `xcode-select` 설정은 건드리지 �
 - 클립보드 읽는 순서: 파일 URL → **텍스트 경로** → 비트맵.
   가운데가 clipaste(`/Users/…/shot-mst4296l.png`) 대응이며, 원본 바이트와 파일명이 살아 있어 가장 우선
 
+**4. 편집** — 붙여넣기 / 드래그 앤 드롭 / 파일 선택. 브러시·모자이크로 가리고, 사각형 선택,
+캔버스를 넓힐 수 있는 자르기, 레이어, 아무 데나 되돌리는 히스토리, PNG 텍스트 메타데이터.
+기하·픽셀 연산은 전부 `Core`(테스트됨), 이 파일은 캔버스와 컨트롤.
+
+**5. 영상** — 드래그 앤 드롭 / ⌘V / 파일 선택. 세 가지 작업이 한 탭 안에 있고, 모두
+`Video.transcode` 하나로 내려갑니다. 세 작업 다 **예상 용량**(즉시 계산)과 변환 중
+**진행률·남은 시간**을 보여 줍니다.
+
+- **용량 맞추기** — 목표 MB를 정하면 그 이하로 내려갑니다.
+  - 기본 순서: 오디오 비트레이트 → 인코딩 효율(HEVC) → 영상 비트레이트 → 해상도 → FPS.
+    각 단계는 목표에 닿을 만큼만 줄이고, 프리셋마다 하한이 있습니다.
+  - **프리셋**: 일반 · 음악·공연(오디오 사수) · 게임·빠른 움직임(화질·프레임 사수) ·
+    화면 녹화·대화(해상도 사수). 프리셋마다 줄이는 순서와 하한이 다릅니다.
+  - **순서 직접**: 다섯 단계를 끌어서 원하는 순서로.
+  - **값 직접**: 높이·FPS·비트레이트·코덱을 직접 입력 → 예상 용량만 확인. 이 모드에서는
+    목표 용량이 참고용이라, 입력값을 낮추는 보정 패스가 돌지 않습니다.
+  - ABR은 한 번에 정확히 안 맞으므로, 결과가 목표를 넘으면 비트레이트를 낮춰 **한 번 더**
+    인코딩합니다 (`용량 조정 중`으로 표시, 최대 2패스).
+  - 하한까지 줄여도 목표에 못 미치면 그렇게 말하고 멈춥니다 (`hitFloor`).
+- **크기 줄이기** — n% 또는 너비×높이. 픽셀 수에 맞춰 비트레이트도 줄이고, FPS·오디오는 그대로.
+- **자르기** — 시작/끝 슬라이더. **재인코딩 없이** 빠르게 자르며(`AVAssetExportPresetPassthrough`),
+  컷은 가장 가까운 키프레임에 맞춰집니다. 리먹스라 진행률은 대략적입니다.
+- 변환 전 소요 시간은 예측하지 않습니다 — 기기·코덱·해상도에 따라 편차가 커서, 진행률 기반
+  남은 시간이 인코딩 시작 1~2초 뒤에 나타나는 쪽을 택했습니다.
+- 전사(transcode)는 새 UUID 폴더에만 씁니다. 무엇도 지우거나 덮어쓰지 않고, 최종 저장은
+  저장 패널이 고른 경로에 `Data.write`.
+
+> apple-design 스킬은 웹(CSS/Pointer Events) 전용이라 이 SwiftUI 앱에는 설치·적용 대상이
+> 아닙니다. 대신 기존 코드의 HIG 선택을 그대로 씁니다 — `uiAnimation`(바운스 없는 부드러운
+> 전환 + Reduce Motion 존중), 시맨틱 컬러, 네이티브 컨트롤.
+
 ## 안전장치
 
 병합·정리는 `createDirectory`와 `copyItem`만 사용합니다. `build.sh --test`가 `Sources/`에
 `removeItem` / `moveItem` / `trashItem` / `replaceItem`이 있으면 빌드를 실패시킵니다.
+영상 전사도 같은 규칙 — 매번 새 UUID 임시 폴더에만 쓰므로 지울 것이 생기지 않습니다.
 
 숨김 파일·숨김 폴더는 아예 대상에서 빠집니다 (`.DS_Store` 때문). 원본은 그대로 있지만
 결과의 "복사 / 건너뜀" 숫자에도 잡히지 않으니, 점으로 시작하는 파일까지 옮겨야 하면
@@ -51,10 +83,13 @@ Xcode(App Store)만 있으면 됩니다. `xcode-select` 설정은 건드리지 �
 
 | 파일 | 역할 |
 |---|---|
-| `Sources/Core.swift` | 순수 로직 (Foundation + ImageIO). SwiftUI 의존 없음 → CLI로 단독 테스트 |
-| `Sources/App.swift` | 앱 진입점, 탭 셸, 백그라운드 작업 러너, 공용 UI |
+| `Sources/Core.swift` | 순수 로직 (Foundation + ImageIO). SwiftUI·AVFoundation 의존 없음 → CLI로 단독 테스트. 영상은 계획(`VideoSpec`/`VideoPlan`/`planReduction`)까지만 |
+| `Sources/App.swift` | 앱 진입점, 탭 셸, 백그라운드 작업 러너, 공용 UI, 저장 패널 |
 | `Sources/FolderViews.swift` | 병합 · 정리 화면 |
 | `Sources/ResizeView.swift` | 리사이즈 화면 |
+| `Sources/EditView.swift` | 편집 화면 + `Bitmap` (RGBA 버퍼 + CGContext) |
+| `Sources/Video.swift` | AVFoundation I/O — 파일을 `VideoSpec`으로 프로브, `VideoPlan`을 새 파일로 인코딩. 뷰 계층처럼 테스트 안 함 |
+| `Sources/VideoView.swift` | 영상 화면 (용량 맞추기 · 크기 줄이기 · 자르기) + `VideoModel` |
 | `Tests/main.swift` | assert 기반 검증 |
 
 ## 메모
