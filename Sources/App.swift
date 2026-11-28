@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 // MARK: - Shell
 
 enum Mode: String, CaseIterable, Identifiable {
-    case merge, organize, resize, edit, video
+    case merge, organize, resize, edit, video, emoticon
     var id: Self { self }
     var title: String {
         switch self {
@@ -34,6 +34,7 @@ enum Mode: String, CaseIterable, Identifiable {
         case .resize: return "리사이즈"
         case .edit: return "편집"
         case .video: return "영상"
+        case .emoticon: return "이모티콘"
         }
     }
 }
@@ -81,7 +82,7 @@ struct RootView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 460)
+                .frame(width: 540)
             }
             .padding(.horizontal, 16)
             .padding(.top, 13)
@@ -96,6 +97,7 @@ struct RootView: View {
                 case .resize:   ResizeView(model: resizeModel)
                 case .edit:     EditView(model: editModel)
                 case .video:    VideoView(model: videoModel)
+                case .emoticon: EmoticonView()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

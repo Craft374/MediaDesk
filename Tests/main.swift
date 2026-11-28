@@ -433,4 +433,24 @@ do {
           Core.formatTimecode(0) == "0:00.0" && Core.formatTimecode(75.4) == "1:15.4")
 }
 
+// MARK: - Mode 6: emoticons
+
+do {
+    let e = dir("emo")
+    write(e, "b/1.png", "x")
+    write(e, "a/10.gif", "x")
+    write(e, "a/2.png", "x")
+    write(e, "a/note.txt", "x")
+    write(e, "a/.hidden.png", "x")
+    write(e, "empty/readme.txt", "x")
+    write(e, "stray.png", "x")
+    let packs = Core.emoticonPacks(in: e)
+    check("emoticon packs: folders only, empty ones dropped, sorted",
+          packs.map(\.name) == ["a", "b"])
+    check("emoticon files: images only, Finder order",
+          packs.first?.files.map(\.lastPathComponent) == ["2.png", "10.gif"])
+    check("missing emoticon folder is just empty",
+          Core.emoticonPacks(in: e.appendingPathComponent("nope")).isEmpty)
+}
+
 print("\nall tests passed")

@@ -231,6 +231,23 @@ enum Core {
         return t.conforms(to: .image)
     }
 
+    /// Emoticon packs: each subfolder of `root` is a pack of images. Packs and
+    /// files are in Finder order ("2" before "10"); empty packs are left out.
+    static func emoticonPacks(in root: URL) -> [(name: String, files: [URL])] {
+        let fm = FileManager.default
+        func children(_ u: URL) -> [URL] {
+            ((try? fm.contentsOfDirectory(at: u, includingPropertiesForKeys: [.isDirectoryKey],
+                                          options: .skipsHiddenFiles)) ?? [])
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        }
+        return children(root)
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            .compactMap { dir in
+                let files = children(dir).filter(isSupportedImage)
+                return files.isEmpty ? nil : (dir.lastPathComponent, files)
+            }
+    }
+
     /// Pixel size as a viewer will show it — EXIF orientation applied, so a
     /// portrait shot from a 6000×4000 sensor reads 4000×6000.
     private static func dimensions(_ p: [CFString: Any]) -> (Int, Int)? {

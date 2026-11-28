@@ -1,11 +1,11 @@
 # MediaDesk
 
-macOS 네이티브 앱 (SwiftUI). 병합 · 정리 · 리사이즈 · 편집 · 영상 다섯 가지 모드.
+macOS 네이티브 앱 (SwiftUI). 병합 · 정리 · 리사이즈 · 편집 · 영상 · 이모티콘 여섯 가지 모드.
 
 ```sh
 ./build.sh          # MediaDesk.app 빌드
 ./build.sh --run    # 빌드 후 실행
-./build.sh --test   # 로직 검증 (실제 임시 폴더 대상, 86개 assert)
+./build.sh --test   # 로직 검증 (실제 임시 폴더 대상, 89개 assert)
 ```
 
 Xcode(App Store)만 있으면 됩니다. `xcode-select` 설정은 건드리지 않고 Xcode 툴체인을 직접 씁니다.
@@ -65,6 +65,13 @@ Xcode(App Store)만 있으면 됩니다. `xcode-select` 설정은 건드리지 �
 - 전사(transcode)는 새 UUID 폴더에만 씁니다. 무엇도 지우거나 덮어쓰지 않고, 최종 저장은
   저장 패널이 고른 경로에 `Data.write`.
 
+**6. 이모티콘** — 누르면 클립보드에 복사 (디스코드·카톡 붙여넣기용).
+- `Emoticons/<팩 이름>/`의 이미지가 팩 하나. 위쪽 칩으로 팩을 고르고, 마지막에 고른 팩을 기억함
+- 빌드 때 앱 안으로 복사되므로 **팩을 추가하면 다시 빌드**
+- 팩 추가: 아카콘은 `scripts/add-arcacon.sh` (사용법은 파일 맨 위), 그 밖의 이미지는 폴더째 넣기
+- 파일 URL + 원본 바이트로 복사 — GIF가 정지 PNG로 바뀌지 않고 움직이는 채로 붙음
+- 움짤은 GIF로 넣을 것. mp4는 이미지가 아니라 목록에 안 뜸 (`ffmpeg`로 변환)
+
 > apple-design 스킬은 웹(CSS/Pointer Events) 전용이라 이 SwiftUI 앱에는 설치·적용 대상이
 > 아닙니다. 대신 기존 코드의 HIG 선택을 그대로 씁니다 — `uiAnimation`(바운스 없는 부드러운
 > 전환 + Reduce Motion 존중), 시맨틱 컬러, 네이티브 컨트롤.
@@ -89,6 +96,7 @@ Xcode(App Store)만 있으면 됩니다. `xcode-select` 설정은 건드리지 �
 | `Sources/ResizeView.swift` | 리사이즈 화면 |
 | `Sources/EditView.swift` | 편집 화면 + `Bitmap` (RGBA 버퍼 + CGContext) |
 | `Sources/Video.swift` | AVFoundation I/O — 파일을 `VideoSpec`으로 프로브, `VideoPlan`을 새 파일로 인코딩. 뷰 계층처럼 테스트 안 함 |
+| `Sources/EmoticonView.swift` | 이모티콘 화면 — 팩 목록은 `Core.emoticonPacks` |
 | `Sources/VideoView.swift` | 영상 화면 (용량 맞추기 · 크기 줄이기 · 자르기) + `VideoModel` |
 | `Tests/main.swift` | assert 기반 검증 |
 

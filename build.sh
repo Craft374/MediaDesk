@@ -30,6 +30,8 @@ fi
 APP="MediaDesk.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+# Emoticon packs (Emoticons/<pack>/*) ship inside the app.
+[ -d Emoticons ] && cp -R Emoticons "$APP/Contents/Resources/"
 
 "$SWIFTC" "${FLAGS[@]}" -parse-as-library Sources/*.swift -o "$APP/Contents/MacOS/MediaDesk"
 
