@@ -258,7 +258,9 @@ enum Core {
               max(size.0, size.1) > maxSide else { return nil }
         let count = CGImageSourceGetCount(src)
         let out = NSMutableData()
-        let uti = outputUTI(for: type as String)
+        // PNG, not outputUTI's JPEG, for unwritable types: arca.live WebP emoticons have transparency.
+        let writable = (CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? []
+        let uti = writable.contains(type as String) ? type as String : UTType.png.identifier
         guard let dest = CGImageDestinationCreateWithData(out, uti as CFString, count, nil) else { return nil }
         let gif = kCGImagePropertyGIFDictionary
         var img: CGImage?
