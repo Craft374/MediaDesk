@@ -85,6 +85,7 @@ final class ArcaconImporter {
                 throw CancellationError()
             } catch { failed += 1 }
         }
+        try Task.checkCancellation() // a cancel mid-download counts as a failed file, not an import
         guard failed < urls.count else { throw ImportError.allFailed }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: pack, to: root.appendingPathComponent(name))
@@ -126,7 +127,9 @@ final class ArcaconImporter {
     /// uploads as a video, and the emoticon grid only shows images).
     nonisolated private static func fetch(_ url: URL, index: Int, into dir: URL, scratch: URL) async throws {
         var req = URLRequest(url: url)
+        // Same headers as scripts/add-arcacon.sh, the path known to work with their CDN.
         req.setValue("https://arca.live/", forHTTPHeaderField: "Referer")
+        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         let base = String(format: "%03d", index)

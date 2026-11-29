@@ -456,8 +456,8 @@ do {
     write(lib, "a/1.png", "x")
     write(lib, "c/1.png", "x")
     let both = Core.emoticonPacks(in: [e, lib])
-    check("emoticon packs from two roots: clashing name gets (1), folders kept apart",
-          both.map(\.name) == ["a", "b", "a (1)", "c"] && both[2].folder.path.hasSuffix("emo-lib/a"))
+    check("emoticon packs from two roots: name order, clashing name gets (1), folders kept apart",
+          both.map(\.name) == ["a", "a (1)", "b", "c"] && both[1].folder.path.hasSuffix("emo-lib/a"))
     check("unique name counts up past taken ones",
           Core.uniqueName("x", taken: ["x", "x (1)"]) == "x (2)" && Core.uniqueName("y", taken: ["x"]) == "y")
 

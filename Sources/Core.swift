@@ -232,7 +232,7 @@ enum Core {
     }
 
     /// Emoticon packs: each subfolder of each root is a pack of images. Packs and
-    /// files are in Finder order ("2" before "10"); empty packs are left out.
+    /// files are in Finder order ("2" before "10") across all roots; empty packs are left out.
     /// A name already used by an earlier root gets " (1)", " (2)"… so names stay
     /// unique — they key the selection, recents and the hidden list.
     static func emoticonPacks(in roots: [URL]) -> [(name: String, folder: URL, files: [URL])] {
@@ -252,6 +252,7 @@ enum Core {
                 taken.insert(name)
                 return (name, dir, files)
             }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     /// `name`, or `name (1)`, `name (2)`… — the first not in `taken`.

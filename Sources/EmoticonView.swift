@@ -47,9 +47,11 @@ struct EmoticonView: View {
         return v.first { $0.name == selected } ?? v.first
     }
 
+    /// Date order is for packs only: files in a pack are written one after another,
+    /// so by date they'd just come out reversed.
     private func items(_ pack: Pack) -> [Item] {
         Core.sorted(pack.files.map { Item(pack: pack.name, url: $0) }.filter { !store.hidden.contains($0.id) },
-                    by: sort, date: { dates[$0.url] ?? .distantPast }, uses: { store.uses[$0.id] ?? 0 })
+                    by: sort == .date ? .name : sort, date: { dates[$0.url] ?? .distantPast }, uses: { store.uses[$0.id] ?? 0 })
     }
 
     /// Newest first; ones since deleted (or whose file is gone) are left out.
