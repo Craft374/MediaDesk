@@ -451,6 +451,28 @@ do {
           packs.first?.files.map(\.lastPathComponent) == ["2.png", "10.gif"])
     check("missing emoticon folder is just empty",
           Core.emoticonPacks(in: e.appendingPathComponent("nope")).isEmpty)
+
+    // 3-frame 200×100 GIF, 0.2s per frame, loops forever.
+    let gifURL = e.appendingPathComponent("anim.gif")
+    let gd = CGImageDestinationCreateWithURL(gifURL as CFURL, UTType.gif.identifier as CFString, 3, nil)!
+    let g = kCGImagePropertyGIFDictionary
+    CGImageDestinationSetProperties(gd, [g: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+    for shade in [0.2, 0.5, 0.8] {
+        let ctx = CGContext(data: nil, width: 200, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(gray: shade, alpha: 1); ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 100))
+        CGImageDestinationAddImage(gd, ctx.makeImage()!, [g: [kCGImagePropertyGIFDelayTime: 0.2]] as CFDictionary)
+    }
+    _ = CGImageDestinationFinalize(gd)
+    let small = Core.shrunkEmoticon(gifURL, maxSide: 64)
+    let ss = small.flatMap { CGImageSourceCreateWithData($0.data as CFData, nil) }
+    let delay = ss.flatMap { (CGImageSourceCopyPropertiesAtIndex($0, 1, nil) as? [CFString: Any])?[g] as? [CFString: Any] }?[kCGImagePropertyGIFDelayTime] as? Double
+    check("shrunk emoticon: GIF stays GIF, long side 64, aspect kept",
+          small?.uti == UTType.gif.identifier && small?.width == 64 && small?.height == 32)
+    check("shrunk emoticon: every frame and its delay kept",
+          ss.map(CGImageSourceGetCount) == 3 && abs((delay ?? 0) - 0.2) < 0.01)
+    check("shrunk emoticon: never upscales", Core.shrunkEmoticon(gifURL, maxSide: 200) == nil)
 }
 
 print("\nall tests passed")

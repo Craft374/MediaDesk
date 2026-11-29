@@ -13,6 +13,8 @@ struct EmoticonView: View {
     @State private var failed = false
     @State private var hovered: URL?
     @AppStorage("emoticonPack") private var selected = ""
+    /// Long side in px of what gets pasted; 0 = original. 48 is Discord's big-emoji size.
+    @AppStorage("emoticonSize") private var size = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The remembered pack, or the first one if it was renamed or removed.
@@ -24,7 +26,18 @@ struct EmoticonView: View {
         Group {
             if let pack = current {
                 VStack(spacing: 0) {
-                    packBar(pack.name)
+                    HStack(spacing: 0) {
+                        packBar(pack.name)
+                        Picker("붙여넣을 크기", selection: $size) {
+                            Text("원본").tag(0)
+                            ForEach([128, 96, 64, 48], id: \.self) { Text("\($0)").tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .fixedSize()
+                        .help("붙여넣을 크기 (긴 변, px)")
+                        .padding(.trailing, 16)
+                    }
                     Divider().opacity(0.55)
                     ScrollView {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6)], spacing: 6) {
@@ -91,7 +104,8 @@ struct EmoticonView: View {
         .accessibilityLabel("이모티콘 \(url.deletingPathExtension().lastPathComponent) 복사")
     }
 
-    private func copy(_ url: URL) {
+    private func copy(_ original: URL) {
+        let url = size > 0 ? (shrunk(original) ?? original) : original
         let item = NSPasteboardItem()
         // File URL: Discord/Kakao attach the file itself, so a GIF stays animated
         // (a bare bitmap would paste as a still PNG). Raw bytes for everything else.
@@ -103,6 +117,21 @@ struct EmoticonView: View {
         let ok = NSPasteboard.general.writeObjects([item])
         failed = !ok
         flash(ok ? "클립보드에 복사됨" : "클립보드에 복사하지 못했습니다.")
+    }
+
+    /// Pasting needs a real file (keeps GIFs animated), so the shrunk copy goes to
+    /// a temp folder; already written ones are reused, never overwritten.
+    /// shortcut: a pack image replaced under the same name keeps its old shrunk copy until reboot clears tmp.
+    private func shrunk(_ url: URL) -> URL? {
+        guard let small = Core.shrunkEmoticon(url, maxSide: size),
+              let ext = UTType(small.uti)?.preferredFilenameExtension else { return nil }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MediaDesk-emoticons/\(size)/\(url.deletingLastPathComponent().lastPathComponent)")
+        let out = dir.appendingPathComponent(url.deletingPathExtension().lastPathComponent)
+            .appendingPathExtension(ext)
+        if FileManager.default.fileExists(atPath: out.path) { return out }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return (try? small.data.write(to: out, options: .withoutOverwriting)) != nil ? out : nil
     }
 
     private func flash(_ message: String) {

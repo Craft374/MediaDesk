@@ -248,6 +248,43 @@ enum Core {
             }
     }
 
+    /// The image shrunk so its long side is `maxSide`, every frame of a GIF kept
+    /// (with its delays and loop count) so it stays animated. Nil when it is
+    /// already that small or can't be read — the caller uses the original.
+    static func shrunkEmoticon(_ url: URL, maxSide: Int) -> Encoded? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let type = CGImageSourceGetType(src),
+              let size = dimensions((CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]) ?? [:]),
+              max(size.0, size.1) > maxSide else { return nil }
+        let count = CGImageSourceGetCount(src)
+        let out = NSMutableData()
+        let uti = outputUTI(for: type as String)
+        guard let dest = CGImageDestinationCreateWithData(out, uti as CFString, count, nil) else { return nil }
+        let gif = kCGImagePropertyGIFDictionary
+        var img: CGImage?
+        // Only loop count and delays: the source's canvas size would be wrong now.
+        func gifProps(_ p: CFDictionary?, _ keys: [CFString]) -> CFDictionary? {
+            guard let d = (p as? [CFString: Any])?[gif] as? [CFString: Any] else { return nil }
+            return [gif: d.filter { keys.contains($0.key) }] as CFDictionary
+        }
+        if let loop = gifProps(CGImageSourceCopyProperties(src, nil), [kCGImagePropertyGIFLoopCount]) {
+            CGImageDestinationSetProperties(dest, loop)
+        }
+        for i in 0..<count {
+            guard let frame = CGImageSourceCreateThumbnailAtIndex(src, i, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxSide
+            ] as CFDictionary) else { return nil }
+            let small = resized(frame, longSide: maxSide)
+            img = small
+            CGImageDestinationAddImage(dest, small, gifProps(CGImageSourceCopyPropertiesAtIndex(src, i, nil),
+                [kCGImagePropertyGIFDelayTime, kCGImagePropertyGIFUnclampedDelayTime]))
+        }
+        guard let img, CGImageDestinationFinalize(dest) else { return nil }
+        return Encoded(data: out as Data, width: img.width, height: img.height, uti: uti)
+    }
+
     /// Pixel size as a viewer will show it — EXIF orientation applied, so a
     /// portrait shot from a 6000×4000 sensor reads 4000×6000.
     private static func dimensions(_ p: [CFString: Any]) -> (Int, Int)? {
