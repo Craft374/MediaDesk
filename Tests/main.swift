@@ -444,13 +444,52 @@ do {
     write(e, "a/.hidden.png", "x")
     write(e, "empty/readme.txt", "x")
     write(e, "stray.png", "x")
-    let packs = Core.emoticonPacks(in: e)
+    let packs = Core.emoticonPacks(in: [e])
     check("emoticon packs: folders only, empty ones dropped, sorted",
           packs.map(\.name) == ["a", "b"])
     check("emoticon files: images only, Finder order",
           packs.first?.files.map(\.lastPathComponent) == ["2.png", "10.gif"])
     check("missing emoticon folder is just empty",
-          Core.emoticonPacks(in: e.appendingPathComponent("nope")).isEmpty)
+          Core.emoticonPacks(in: [e.appendingPathComponent("nope")]).isEmpty)
+
+    let lib = dir("emo-lib")
+    write(lib, "a/1.png", "x")
+    write(lib, "c/1.png", "x")
+    let both = Core.emoticonPacks(in: [e, lib])
+    check("emoticon packs from two roots: clashing name gets (1), folders kept apart",
+          both.map(\.name) == ["a", "b", "a (1)", "c"] && both[2].folder.path.hasSuffix("emo-lib/a"))
+    check("unique name counts up past taken ones",
+          Core.uniqueName("x", taken: ["x", "x (1)"]) == "x (2)" && Core.uniqueName("y", taken: ["x"]) == "y")
+
+    let d0 = Date(timeIntervalSince1970: 0), d1 = Date(timeIntervalSince1970: 100)
+    let items = ["a", "b", "c", "d"]
+    let dates = ["a": d0, "b": d1, "c": d0, "d": d1], uses = ["c": 5, "a": 1, "d": 1]
+    check("sort by name keeps Finder order",
+          Core.sorted(items, by: .name, date: { dates[$0]! }, uses: { uses[$0] ?? 0 }) == items)
+    check("sort by date: newest first, ties stay in order",
+          Core.sorted(items, by: .date, date: { dates[$0]! }, uses: { _ in 0 }) == ["b", "d", "a", "c"])
+    check("sort by uses: most first, ties stay in order",
+          Core.sorted(items, by: .uses, date: { _ in d0 }, uses: { uses[$0] ?? 0 }) == ["c", "a", "d", "b"])
+
+    check("recents: newest first, no duplicates, capped",
+          Core.pushRecent(["a", "b", "c"], "b") == ["b", "a", "c"] && Core.pushRecent(["a", "b"], "c", cap: 2) == ["c", "a"])
+
+    check("arcacon page: forms a user pastes",
+          Core.arcaconPage("https://arca.live/e/7670?sort=rank&p=1")?.absoluteString == "https://arca.live/e/7670"
+          && Core.arcaconPage(" arca.live/e/54566 ")?.absoluteString == "https://arca.live/e/54566")
+    check("arcacon page: other hosts and paths refused",
+          Core.arcaconPage("https://evil.com/e/1") == nil && Core.arcaconPage("https://arca.live/b/1") == nil
+          && Core.arcaconPage("https://arca.live/e/12a") == nil && Core.arcaconPage("https://arca.live/e/") == nil)
+    check("arcacon pages: several pasted at once, repeats dropped",
+          Core.arcaconPages("https://arca.live/e/1?p=1\narca.live/e/2, https://arca.live/e/1 junk").map(\.lastPathComponent) == ["1", "2"])
+    check("arcacon file: https image/video only",
+          Core.arcaconFile("https://ac.arca.live/x/a.png?expires=1") != nil
+          && Core.arcaconFile("https://ac.arca.live/x/a.mp4") != nil
+          && Core.arcaconFile("http://ac.arca.live/x/a.png") == nil
+          && Core.arcaconFile("https://ac.arca.live/x/a.html") == nil
+          && Core.arcaconFile("file:///etc/a.png") == nil)
+    check("pack name from title: no slash/colon/leading dot, fallback when empty",
+          Core.packName(" ../a/b:c ", fallback: "f") == "a b c" && Core.packName(" . ", fallback: "f") == "f")
 
     // 3-frame 200×100 GIF, 0.2s per frame, loops forever.
     let gifURL = e.appendingPathComponent("anim.gif")

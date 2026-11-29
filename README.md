@@ -62,13 +62,20 @@ Xcode 툴체인을 직접 씁니다.
 ### 이모티콘
 이모티콘을 누르면 클립보드에 복사됩니다. 디스코드·카카오톡에서 ⌘V로 붙여 넣으세요.
 위쪽 칩으로 팩을 고르고, 마지막에 고른 팩을 기억합니다.
-오른쪽 크기(원본 · 128 · 96 · 64 · 48px)를 고르면 그 크기로 줄여서 복사합니다. 디스코드에서 너무 크게 보일 때 쓰세요. GIF는 움직이는 채로 줄어듭니다.
 
-이모티콘 이미지는 저장소에 들어 있지 않습니다. 직접 넣고 다시 빌드하세요.
+- **크기**: 오른쪽 크기(원본 · 128 · 96 · 64 · 48px)를 고르면 그 크기로 줄여서 복사합니다. 디스코드에서 너무 크게 보일 때 쓰세요. GIF는 움직이는 채로 줄어듭니다.
+- **최근**: 맨 앞 `최근` 칩에 최근에 쓴 순서대로 모입니다. 우클릭 → `최근 목록에서 빼기`.
+- **정렬**: 오른쪽 메뉴에서 이름순 · 추가한 날짜순 · 많이 쓴 순. 팩 순서와 팩 안 순서에 같이 적용됩니다.
+- **삭제**: 이모티콘이나 팩 칩을 우클릭 → `삭제`. 목록에서 숨기기만 하고 파일은 지우지 않습니다.
+  이모티콘은 팩 칩 우클릭 → `삭제한 이모티콘 되돌리기`, 팩은 메뉴 → `삭제한 팩 되돌리기`로 되돌립니다.
 
-- **아무 이미지나**: `Emoticons/<팩 이름>/` 폴더에 PNG·JPG·GIF를 넣고 `./build.sh`.
-  움짤은 GIF로 넣으세요 (mp4는 목록에 안 나옵니다).
-- **아카콘**: `scripts/add-arcacon.sh`가 받기와 mp4 → GIF 변환을 해 줍니다. `ffmpeg`가 필요합니다.
+#### 이모티콘 넣기
+- **아카콘 (앱에서)**: 오른쪽 위 `+` → 아카콘 주소를 붙여 넣고 `가져오기`. 여러 개는 줄을 바꿔 한 번에 넣으면 됩니다.
+  앱 안의 웹 화면으로 페이지를 읽어서, 보안 확인이 뜨면 그 화면에서 통과하면 됩니다. mp4 움짤은 GIF로 바꿉니다 (ffmpeg 필요 없음).
+  받은 팩은 `~/Library/Application Support/MediaDesk/Emoticons/`에 들어가고, 다시 빌드할 필요가 없습니다.
+- **아무 이미지나**: 메뉴 → `이모티콘 폴더 열기`에 `<팩 이름>/` 폴더째 PNG·JPG·GIF를 넣고 메뉴 → `새로고침`.
+  또는 저장소의 `Emoticons/<팩 이름>/`에 넣고 `./build.sh` (앱 안에 같이 들어갑니다).
+- **아카콘 (스크립트)**: `scripts/add-arcacon.sh`도 그대로 씁니다. `ffmpeg`가 필요합니다.
   1. 브라우저에서 아카콘 페이지를 열고 개발자 도구 콘솔에서 스크립트 맨 위의 한 줄을 실행 (주소 목록이 클립보드로 복사됨)
   2. `./scripts/add-arcacon.sh "팩 이름"`
   3. `./build.sh`
@@ -80,7 +87,7 @@ Xcode 툴체인을 직접 씁니다.
 ```sh
 ./build.sh          # 빌드
 ./build.sh --run    # 빌드 후 실행
-./build.sh --test   # 로직 테스트 (실제 임시 폴더 대상, 100개 assert)
+./build.sh --test   # 로직 테스트 (실제 임시 폴더 대상, 111개 assert)
 ```
 
 | 파일 | 역할 |
@@ -92,7 +99,8 @@ Xcode 툴체인을 직접 씁니다.
 | `Sources/EditView.swift` | 편집 화면 + `Bitmap` (RGBA 버퍼 + CGContext) |
 | `Sources/Video.swift` | AVFoundation 입출력: 영상 분석(`VideoSpec`), 인코딩(`VideoPlan` → 새 파일) |
 | `Sources/VideoView.swift` | 영상 화면 + `VideoModel` |
-| `Sources/EmoticonView.swift` | 이모티콘 화면. 팩 목록은 `Core.emoticonPacks` |
+| `Sources/EmoticonView.swift` | 이모티콘 화면 + 최근·사용 횟수·숨김 기록(`EmoticonStore`). 팩 목록은 `Core.emoticonPacks` |
+| `Sources/Arcacon.swift` | 앱 안 아카콘 가져오기 (WKWebView로 목록 읽기, 받기, mp4 → GIF) |
 | `scripts/add-arcacon.sh` | 아카콘 팩 추가 |
 | `Tests/main.swift` | assert 기반 테스트 |
 
@@ -100,6 +108,8 @@ Xcode 툴체인을 직접 씁니다.
 - 병합·정리는 `createDirectory`와 `copyItem`만 씁니다. `./build.sh --test`는 `Sources/`에
   `removeItem` · `moveItem` · `trashItem` · `replaceItem`이 있으면 실패합니다.
 - 영상 변환은 매번 새 임시 폴더에만 쓰고, 최종 저장은 저장 패널에서 고른 경로에만 씁니다.
+- 이모티콘 삭제는 숨기기입니다. 아카콘 가져오기는 새 임시 폴더에서 팩을 다 만든 뒤에만 `copyItem`으로 넣어서,
+  실패하면 아무것도 남지 않고 기존 팩을 덮어쓰지 않습니다.
 - 숨김 파일(`.DS_Store` 등)은 병합·정리 대상에서 빠집니다. 필요하면 `Core.listFiles`의
   `.skipsHiddenFiles`를 빼세요.
 

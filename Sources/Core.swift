@@ -231,21 +231,102 @@ enum Core {
         return t.conforms(to: .image)
     }
 
-    /// Emoticon packs: each subfolder of `root` is a pack of images. Packs and
+    /// Emoticon packs: each subfolder of each root is a pack of images. Packs and
     /// files are in Finder order ("2" before "10"); empty packs are left out.
-    static func emoticonPacks(in root: URL) -> [(name: String, files: [URL])] {
+    /// A name already used by an earlier root gets " (1)", " (2)"… so names stay
+    /// unique — they key the selection, recents and the hidden list.
+    static func emoticonPacks(in roots: [URL]) -> [(name: String, folder: URL, files: [URL])] {
         let fm = FileManager.default
         func children(_ u: URL) -> [URL] {
             ((try? fm.contentsOfDirectory(at: u, includingPropertiesForKeys: [.isDirectoryKey],
                                           options: .skipsHiddenFiles)) ?? [])
                 .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         }
-        return children(root)
+        var taken = Set<String>()
+        return roots.flatMap(children)
             .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
             .compactMap { dir in
                 let files = children(dir).filter(isSupportedImage)
-                return files.isEmpty ? nil : (dir.lastPathComponent, files)
+                guard !files.isEmpty else { return nil }
+                let name = uniqueName(dir.lastPathComponent, taken: taken)
+                taken.insert(name)
+                return (name, dir, files)
             }
+    }
+
+    /// `name`, or `name (1)`, `name (2)`… — the first not in `taken`.
+    static func uniqueName(_ name: String, taken: Set<String>) -> String {
+        guard taken.contains(name) else { return name }
+        var n = 1
+        while taken.contains("\(name) (\(n))") { n += 1 }
+        return "\(name) (\(n))"
+    }
+
+    /// Key for recents, use counts and the hidden list. Not the absolute path:
+    /// the bundled packs move with the app.
+    static func emoticonID(pack: String, file: URL) -> String { "\(pack)/\(file.lastPathComponent)" }
+
+    enum EmoticonSort: String, CaseIterable { case name, date, uses }
+
+    /// Stable sort: `.name` keeps the given (Finder) order, `.date` is newest
+    /// first and `.uses` most-used first, ties keeping the given order.
+    static func sorted<T>(_ items: [T], by sort: EmoticonSort,
+                          date: (T) -> Date, uses: (T) -> Int) -> [T] {
+        let indexed = Array(items.enumerated())
+        switch sort {
+        case .name: return items
+        case .date: return indexed.sorted { (date($0.element), -$0.offset) > (date($1.element), -$1.offset) }.map(\.element)
+        case .uses: return indexed.sorted { (uses($0.element), -$0.offset) > (uses($1.element), -$1.offset) }.map(\.element)
+        }
+    }
+
+    static func creationDate(_ url: URL) -> Date {
+        (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
+    }
+
+    /// Most recent first, no duplicates, at most `cap`.
+    static func pushRecent(_ list: [String], _ id: String, cap: Int = 48) -> [String] {
+        Array(([id] + list.filter { $0 != id }).prefix(cap))
+    }
+
+    // MARK: - Arcacon import (arca.live)
+
+    /// `arca.live/e/<number>` in any form a user might paste → canonical page URL.
+    static func arcaconPage(_ raw: String) -> URL? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.contains("://") { s = "https://" + s }
+        guard let c = URLComponents(string: s), c.scheme == "https" || c.scheme == "http",
+              c.host == "arca.live" || c.host == "www.arca.live" else { return nil }
+        let parts = c.path.split(separator: "/")
+        guard parts.count == 2, parts[0] == "e", !parts[1].isEmpty, parts[1].allSatisfy(\.isASCII),
+              parts[1].allSatisfy(\.isNumber) else { return nil }
+        return URL(string: "https://arca.live/e/\(parts[1])")
+    }
+
+    /// Every arcacon page in pasted text (one or many, any separator), in order, no repeats.
+    static func arcaconPages(_ text: String) -> [URL] {
+        var seen = Set<URL>()
+        return text.split(whereSeparator: { $0.isWhitespace || $0 == "," })
+            .compactMap { arcaconPage(String($0)) }
+            .filter { seen.insert($0).inserted }
+    }
+
+    static let arcaconFileExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "mp4", "webm"]
+
+    /// A file address scraped from the page: only https, only image/video extensions.
+    static func arcaconFile(_ raw: String) -> URL? {
+        guard let u = URL(string: raw), u.scheme == "https", u.host != nil,
+              arcaconFileExtensions.contains(u.pathExtension.lowercased()) else { return nil }
+        return u
+    }
+
+    /// The page title as a folder name: no "/" or ":", no leading ".", not empty.
+    static func packName(_ title: String, fallback: String) -> String {
+        var s = title.replacingOccurrences(of: "/", with: " ").replacingOccurrences(of: ":", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasPrefix(".") { s.removeFirst() }
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? fallback : String(s.prefix(80))
     }
 
     /// The image shrunk so its long side is `maxSide`, every frame of a GIF kept
