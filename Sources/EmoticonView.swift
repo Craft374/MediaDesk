@@ -27,6 +27,9 @@ struct EmoticonView: View {
     @State private var failed = false
     @State private var hovered: String?
     @State private var importing = false
+    /// Recents and use counts as of the last tab/sort change. Re-sorting on every
+    /// click would move the emoticon under the cursor, so the grid sorts by this.
+    @State private var frozen = (recent: [String](), uses: [String: Int]())
     @AppStorage("emoticonPack") private var selected = ""
     /// Long side in px of what gets pasted; 0 = original. 48 is Discord's big-emoji size.
     @AppStorage("emoticonSize") private var size = 0
@@ -38,7 +41,7 @@ struct EmoticonView: View {
     private var visiblePacks: [Pack] {
         Core.sorted(packs.filter { !store.hiddenPacks.contains($0.name) }, by: sort,
                     date: { dates[$0.folder] ?? .distantPast },
-                    uses: { p in p.files.reduce(0) { $0 + (store.uses[Core.emoticonID(pack: p.name, file: $1)] ?? 0) } })
+                    uses: { p in p.files.reduce(0) { $0 + (frozen.uses[Core.emoticonID(pack: p.name, file: $1)] ?? 0) } })
     }
 
     /// The remembered pack, or the first one if it was renamed or deleted.
@@ -51,14 +54,17 @@ struct EmoticonView: View {
     /// so by date they'd just come out reversed.
     private func items(_ pack: Pack) -> [Item] {
         Core.sorted(pack.files.map { Item(pack: pack.name, url: $0) }.filter { !store.hidden.contains($0.id) },
-                    by: sort == .date ? .name : sort, date: { dates[$0.url] ?? .distantPast }, uses: { store.uses[$0.id] ?? 0 })
+                    by: sort == .date ? .name : sort, date: { dates[$0.url] ?? .distantPast }, uses: { frozen.uses[$0.id] ?? 0 })
     }
 
-    /// Newest first; ones since deleted (or whose file is gone) are left out.
+    /// Newest first as of `frozen`; ones since removed, deleted or gone are left out.
     private var recentItems: [Item] {
-        store.recent.compactMap { byID[$0] }
+        let current = Set(store.recent)
+        return frozen.recent.filter(current.contains).compactMap { byID[$0] }
             .filter { !store.hidden.contains($0.id) && !store.hiddenPacks.contains($0.pack) }
     }
+
+    private func freeze() { frozen = (store.recent, store.uses) }
 
     private func reload() {
         let roots = [Bundle.main.url(forResource: "Emoticons", withExtension: nil), Self.libraryRoot]
@@ -76,6 +82,7 @@ struct EmoticonView: View {
         }
         dates = d
         byID = ids
+        freeze()
     }
 
     var body: some View {
@@ -88,6 +95,8 @@ struct EmoticonView: View {
         .uiAnimation(.snappy(duration: 0.2), value: toast)
         .uiAnimation(value: selected)
         .onAppear(perform: reload)
+        .onChange(of: selected) { freeze() }
+        .onChange(of: sort) { freeze() }
         .sheet(isPresented: $importing) {
             ArcaconImportSheet(root: Self.libraryRoot, taken: Set(packs.map(\.name))) { name in
                 reload()
