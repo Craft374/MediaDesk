@@ -138,22 +138,26 @@ final class ResizeModel {
         }
     }
 
-    func commitPercent() {
+    /// Enter always picks the custom row; focus loss only when the value
+    /// changed, so clicking a preset row out of the field keeps that click.
+    func commitPercent(select: Bool = true) {
+        let old = customPercent
         if let v = Int(percentDraft.trimmingCharacters(in: .whitespaces)), (1...100).contains(v) {
             customPercent = v
             compute()
         }
         percentDraft = "\(customPercent)"
-        selected = options.last?.id      // custom row is always last
+        if select || customPercent != old { selected = options.last?.id }   // custom row is always last
     }
 
-    func commitMB() {
+    func commitMB(select: Bool = true) {
+        let old = customMB
         if let v = Double(mbDraft.trimmingCharacters(in: .whitespaces)), v >= 0.05, v <= 5000 {
             customMB = v
             compute()
         }
         mbDraft = customMB == customMB.rounded() ? "\(Int(customMB))" : "\(customMB)"
-        selected = options.last?.id
+        if select || customMB != old { selected = options.last?.id }
     }
 
     // MARK: Clipboard
@@ -265,6 +269,7 @@ struct ResizeView: View {
     @Bindable var model: ResizeModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var over = false
+    @FocusState private var editingCustom: Bool
 
     var body: some View {
         ZStack {
@@ -274,6 +279,11 @@ struct ResizeView: View {
                 HStack(spacing: 18) {
                     previewPane
                     controlPane.frame(width: 328)
+                        .onChange(of: editingCustom) {
+                            guard !editingCustom else { return }
+                            if model.mode == .percent { model.commitPercent(select: false) }
+                            else { model.commitMB(select: false) }
+                        }
                 }
                 .padding(20)
             }
@@ -425,6 +435,7 @@ struct ResizeView: View {
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 14, weight: .semibold).monospacedDigit())
                                 .frame(width: 34)
+                                .focused($editingCustom)
                                 .onSubmit { model.commitPercent() }
                             Text("%").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
                         } else {
@@ -432,12 +443,10 @@ struct ResizeView: View {
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 14, weight: .semibold).monospacedDigit())
                                 .frame(width: 34)
+                                .focused($editingCustom)
                                 .onSubmit { model.commitMB() }
                             Text("MB").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
                         }
-                        Text("↩")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
                     }
                 } else {
                     Text(option.title)

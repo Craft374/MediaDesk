@@ -665,6 +665,7 @@ struct EditView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dropOver = false
     @State private var hoverPoint: CGPoint?
+    @FocusState private var editingTarget: Bool
 
     var body: some View {
         ZStack {
@@ -1129,7 +1130,9 @@ struct EditView: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12, weight: .semibold).monospacedDigit())
                     .frame(width: 60)
+                    .focused($editingTarget)
                     .onSubmit { commitTarget() }
+                    .onChange(of: editingTarget) { if !editingTarget { commitTarget() } }
                 Text("MB").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
             }
             .disabled(!model.shrinkOnSave)

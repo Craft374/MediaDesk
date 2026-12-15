@@ -23,6 +23,20 @@ struct MediaDeskApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     // Closing the window quits — nothing to persist, so shutdown is instant.
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
+
+    // AppKit keeps a text field focused when you click empty space or a plain
+    // view, so "type a value, click elsewhere" never ended editing. Ending it
+    // here lets the fields commit on focus loss (their @FocusState onChange).
+    func applicationDidFinishLaunching(_ note: Notification) {
+        NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { e in
+            if let w = e.window, let editor = w.firstResponder as? NSTextView, editor.isFieldEditor,
+               let field = editor.delegate as? NSView,
+               !field.bounds.contains(field.convert(e.locationInWindow, from: nil)) {
+                w.makeFirstResponder(nil)
+            }
+            return e
+        }
+    }
 }
 
 // MARK: - Shell

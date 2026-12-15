@@ -236,6 +236,7 @@ final class VideoModel {
     }
 
     func run() {
+        commitDrafts()
         guard let url, let spec, let plan, !running else { return }
         let mode = self.mode
         // "값 직접 입력" means the numbers are the user's — don't let the
@@ -301,6 +302,17 @@ final class VideoModel {
 
     func cancel() { job?.cancel() }
 
+    /// Typed values only reach the plan once committed — on Enter, focus loss,
+    /// or here at the start of a run, so 변환 시작 never uses a stale target.
+    func commitDrafts() {
+        if let v = Double(targetDraft.trimmingCharacters(in: .whitespaces)), v >= 0.2, v <= 5000 {
+            targetMB = v
+        }
+        targetDraft = targetMB == targetMB.rounded() ? "\(Int(targetMB))" : "\(targetMB)"
+        if let v = Int(percentDraft.trimmingCharacters(in: .whitespaces)) { percent = min(100, max(1, v)) }
+        percentDraft = "\(percent)"
+    }
+
     // MARK: Output
 
     private func outputName() -> String {
@@ -348,6 +360,7 @@ struct VideoView: View {
     @Bindable var model: VideoModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var over = false
+    @FocusState private var editingDraft: Bool
 
     var body: some View {
         ZStack {
@@ -357,6 +370,7 @@ struct VideoView: View {
                 HStack(spacing: 18) {
                     previewPane
                     controlPane.frame(width: 340)
+                        .onChange(of: editingDraft) { if !editingDraft { model.commitDrafts() } }
                 }
                 .padding(20)
             }
@@ -496,7 +510,8 @@ struct VideoView: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 13, weight: .semibold).monospacedDigit())
                     .frame(width: 60)
-                    .onSubmit { commitTarget() }
+                    .focused($editingDraft)
+                    .onSubmit { model.commitDrafts() }
                 Text("MB").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
             }
 
@@ -636,7 +651,8 @@ struct VideoView: View {
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12).monospacedDigit())
                             .frame(width: 50)
-                            .onSubmit { if let v = Int(model.percentDraft) { model.percent = min(100, max(1, v)) } }
+                            .focused($editingDraft)
+                            .onSubmit { model.commitDrafts() }
                         Text("%").font(.system(size: 11)).foregroundStyle(.tertiary)
                     }
                 }
@@ -807,13 +823,5 @@ struct VideoView: View {
                 .padding(.bottom, 26)
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
         }
-    }
-
-    private func commitTarget() {
-        if let v = Double(model.targetDraft.trimmingCharacters(in: .whitespaces)), v >= 0.2, v <= 5000 {
-            model.targetMB = v
-        }
-        model.targetDraft = model.targetMB == model.targetMB.rounded()
-            ? "\(Int(model.targetMB))" : "\(model.targetMB)"
     }
 }
