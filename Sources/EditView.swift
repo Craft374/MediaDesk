@@ -154,6 +154,7 @@ final class EditModel {
     var activeLayerID: UUID?
     var canvasSize: CGSize = .zero
     var sourceName = ""
+    var sourceBytes = 0
     var scaledDown = false
     var displayImage: CGImage?
 
@@ -262,6 +263,7 @@ final class EditModel {
             canvasSize = CGSize(width: cg.width, height: cg.height)
             scaledDown = decoded.1.map { max($0.0, $0.1) > Core.maxEditDimension } ?? false
             sourceName = name
+            sourceBytes = data.count
             let layer = EditLayer(name: "배경", image: baked)
             layers = [layer]
             activeLayerID = layer.id
@@ -879,8 +881,9 @@ struct EditView: View {
                 Text(model.sourceName).font(.system(size: 11)).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
-                Text("\(Int(model.canvasSize.width)) × \(Int(model.canvasSize.height))")
+                Text("\(Int(model.canvasSize.width)) × \(Int(model.canvasSize.height)) · \(Core.formatBytes(model.sourceBytes))")
                     .font(.system(size: 11).monospacedDigit()).foregroundStyle(.tertiary)
+                    .fixedSize()   // the file name truncates first
                 Button { model.paste() } label: { Image(systemName: "doc.on.clipboard") }
                     .help("붙여넣기 (⌘V)")
                 Button { model.openPanel() } label: { Image(systemName: "folder") }
@@ -911,7 +914,18 @@ struct EditView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
-            slider("브러시 크기", value: $model.brushSize, range: 4...120, unit: "px")
+            // Colour well sits left of the size slider — its own row pushed the
+            // panel into scrolling.
+            HStack(alignment: .bottom, spacing: 8) {
+                if model.paintMode != .erase {
+                    ColorPicker("색", selection: $model.color, supportsOpacity: false)
+                        .labelsHidden()
+                    Button { model.rememberColor() } label: { Image(systemName: "plus.circle") }
+                        .buttonStyle(.borderless)
+                        .help("이 색 저장")
+                }
+                slider("브러시 크기", value: $model.brushSize, range: 4...120, unit: "px")
+            }
 
             if model.paintMode == .mosaic {
                 slider("모자이크 픽셀", value: Binding(
@@ -919,19 +933,14 @@ struct EditView: View {
                     set: { model.mosaicBlock = Int($0) }), range: 2...64, unit: "px")
             }
 
-            if model.paintMode != .erase {
+            if model.paintMode != .erase, !model.recentColors.isEmpty {
                 HStack(spacing: 8) {
-                    ColorPicker("색", selection: $model.color, supportsOpacity: false)
-                        .labelsHidden()
                     ForEach(Array(model.recentColors.enumerated()), id: \.offset) { _, c in
                         Circle().fill(c).frame(width: 20, height: 20)
                             .overlay(Circle().strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
                             .onTapGesture { model.color = c }
                     }
                     Spacer(minLength: 0)
-                    Button("저장") { model.rememberColor() }
-                        .buttonStyle(.borderless)
-                        .font(.system(size: 11))
                 }
             }
             Text(hint).font(.system(size: 11)).foregroundStyle(.tertiary)
