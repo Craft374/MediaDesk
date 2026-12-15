@@ -159,8 +159,14 @@ final class AudioModel {
 
     func togglePlay() {
         guard let player else { return }
-        if playing { player.pause() } else { player.play() }
-        playing.toggle()
+        if player.timeControlStatus == .playing {
+            player.pause()
+        } else {
+            // Ended (or never started): play the selection from its start.
+            if let i = info, player.currentTime().seconds >= min(end, i.duration) - 0.05 { seek(start) }
+            player.play()
+        }
+        playing = player.rate > 0
     }
 
     func seek(_ seconds: Double) {
@@ -385,7 +391,7 @@ struct AudioView: View {
                 let lo = b * levels.count / bars
                 guard lo < levels.count else { break }
                 let peak = levels[lo..<min(levels.count, lo + perBar)].max() ?? -120
-                let h = max(1, CGFloat((Double(peak) + 60) / 60).clamped(0, 1) * size.height)
+                let h = max(1, min(1, max(0, CGFloat((Double(peak) + 60) / 60))) * size.height)
                 let t = (Double(b) + 0.5) / Double(bars) * info.duration
                 let on = kept.contains { $0.contains(t) }
                 let x = CGFloat(b) / CGFloat(bars) * size.width
@@ -584,8 +590,4 @@ struct AudioView: View {
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
         }
     }
-}
-
-private extension Comparable {
-    func clamped(_ lo: Self, _ hi: Self) -> Self { min(max(self, lo), hi) }
 }
