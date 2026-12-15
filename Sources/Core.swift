@@ -1210,8 +1210,8 @@ enum Core {
     /// `hitFloor` says it ran out of room.
     ///
     /// ponytail: single-pass analytic estimate. The real encoder's ABR lands
-    /// within ~10%, so `Video.transcode` does one corrective pass if the
-    /// measured file overshoots. Good enough; a rate-control search per encode
+    /// within ~10%, so `Video.transcode` re-encodes via `shrinkVideoPlan`
+    /// while the measured file overshoots. Good enough; a rate-control search per encode
     /// would cost minutes.
     static func planReduction(spec: VideoSpec, targetBytes: Int,
                               order: [ReductionStep]? = nil,
@@ -1270,6 +1270,38 @@ enum Core {
         return VideoPlan(width: w, height: h, fps: fps, videoBitrate: vb, audioBitrate: ab,
                          useHEVC: hevc, estimatedBytes: est(), stepsApplied: applied,
                          hitFloor: est() > targetBytes)
+    }
+
+    /// The next encode after one measured `measuredBytes` against `targetBytes`.
+    /// Bitrate first; once it's below what the frame can carry, step the height
+    /// and then the fps down a rung. nil = nothing left to cut. AAC is clamped
+    /// to 64–320k by the encoder, so the audio actually written is what counts.
+    static func shrinkVideoPlan(_ p: VideoPlan, measuredBytes: Int, targetBytes: Int) -> VideoPlan? {
+        guard measuredBytes > targetBytes, measuredBytes > 0 else { return nil }
+        let factor = Double(targetBytes) / Double(measuredBytes) * 0.95
+        let audioNow = p.audioBitrate > 0 ? min(320_000, max(64_000, p.audioBitrate)) : 0
+        let total = Double(p.videoBitrate + audioNow) * factor
+
+        var n = p
+        n.audioBitrate = audioNow > 0 ? max(64_000, Int(Double(audioNow) * factor)) : 0
+        var changed = n.audioBitrate < audioNow
+        let wantVB = max(100_000, Int(total) - n.audioBitrate)
+        if wantVB < p.videoBitrate { n.videoBitrate = wantVB; changed = true }
+        // A smaller frame at the same bitrate looks better than a starved big one.
+        if wantVB < videoFloor(width: n.width, height: n.height, fps: n.fps, perMP: 600_000) {
+            if let h = heightLadder.first(where: { $0 < n.height }) {
+                n.width = even(Int((Double(n.width) / Double(n.height) * Double(h)).rounded()))
+                n.height = h
+                changed = true
+            } else if let f = fpsLadder.first(where: { $0 < n.fps }) {
+                n.fps = f
+                changed = true
+            }
+        }
+        guard changed else { return nil }
+        n.estimatedBytes = Int(Double(measuredBytes) * Double(n.videoBitrate + n.audioBitrate)
+                               / Double(max(p.videoBitrate + audioNow, 1)))
+        return n
     }
 
     private static func clampedVB(current: Int, floor: Int, needed: Int) -> Int {

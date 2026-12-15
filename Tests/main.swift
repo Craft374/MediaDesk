@@ -429,6 +429,26 @@ do {
     check("no-audio source never invents an audio bitrate", silentFit.audioBitrate == 0)
     check("no-audio source still lands under target", silentFit.estimatedBytes <= 5_000_000)
 
+    // Corrective passes after an encode overshoots.
+    let p1 = Core.planReduction(spec: hd, targetBytes: 20_000_000)
+    let p2 = Core.shrinkVideoPlan(p1, measuredBytes: 24_000_000, targetBytes: 20_000_000)!
+    check("overshoot: next pass lowers the bitrate by at least the overshoot",
+          p2.videoBitrate + max(64_000, p2.audioBitrate)
+            <= Int(Double(p1.videoBitrate + max(64_000, p1.audioBitrate)) * 20 / 24))
+    check("no overshoot: no extra pass",
+          Core.shrinkVideoPlan(p1, measuredBytes: 19_000_000, targetBytes: 20_000_000) == nil)
+    let starved = Core.shrinkVideoPlan(p1, measuredBytes: 100_000_000, targetBytes: 2_000_000)!
+    check("starved bitrate: steps the height down, keeps the aspect",
+          starved.height < p1.height && abs(Double(starved.width) / Double(starved.height) - 16.0 / 9) < 0.02)
+    var tiny = p1
+    var guardN = 0
+    while let next = Core.shrinkVideoPlan(tiny, measuredBytes: 100_000_000, targetBytes: 1_000), guardN < 50 {
+        tiny = next; guardN += 1
+    }
+    check("shrinking ends: floor bitrate, lowest height and fps, then nil",
+          guardN < 50 && tiny.videoBitrate == 100_000 && tiny.height == 270 && tiny.fps == 15
+          && tiny.audioBitrate == 64_000)
+
     check("timecode formats mm:ss.t",
           Core.formatTimecode(0) == "0:00.0" && Core.formatTimecode(75.4) == "1:15.4")
 }

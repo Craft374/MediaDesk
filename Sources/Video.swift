@@ -89,28 +89,29 @@ enum Video {
         return d
     }
 
-    /// Encodes the whole of `source` to `plan`. Runs one corrective pass (lower
-    /// bitrate) if the first output overshoots `targetBytes` — the request's
-    /// "해당 용량까지 줄이기" has to land under, and single-pass ABR misses by
-    /// up to ~10%.
+    /// Encodes the whole of `source` to `plan`. While the output overshoots
+    /// `targetBytes`, re-encodes with `Core.shrinkVideoPlan` (bitrate, then
+    /// height, then fps) — "해당 용량까지 줄이기" has to land under, and
+    /// single-pass ABR misses by ~10% (far more when the plan hit its floors).
     static func transcode(source: URL, plan: Core.VideoPlan, targetBytes: Int? = nil,
-                          onCorrectivePass: @escaping @Sendable () -> Void = {},
+                          onCorrectivePass: @escaping @Sendable (Int) -> Void = { _ in },
                           progress: @escaping @Sendable (Double) -> Void,
                           isCancelled: @escaping @Sendable () -> Bool) async throws -> Output {
         var current = plan
         var out = try await encodePass(source: source, plan: current,
                                        progress: progress, isCancelled: isCancelled)
-        if let target = targetBytes, out.bytes > target, !isCancelled() {
-            // Pass 2 is as slow as pass 1 — the caller resets its progress bar
-            // here so it doesn't sit pinned at 100%.
-            onCorrectivePass()
-            let factor = Double(target) / Double(out.bytes) * 0.95
-            current.videoBitrate = max(120_000, Int(Double(current.videoBitrate) * factor))
-            current.audioBitrate = current.audioBitrate > 0
-                ? max(48_000, Int(Double(current.audioBitrate) * factor)) : 0
+        var pass = 1
+        while let target = targetBytes, out.bytes > target, pass < 5, !isCancelled(),
+              let next = Core.shrinkVideoPlan(current, measuredBytes: out.bytes, targetBytes: target) {
+            // Each pass is as slow as the first — the caller resets its progress
+            // bar here so it doesn't sit pinned at 100%.
+            pass += 1
+            onCorrectivePass(pass)
+            current = next
             out = try await encodePass(source: source, plan: current,
                                        progress: progress, isCancelled: isCancelled)
         }
+        if isCancelled() { throw VideoError.cancelled }
         return out
     }
 

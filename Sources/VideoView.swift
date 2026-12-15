@@ -80,8 +80,9 @@ final class VideoModel {
     // Run
     var running = false
     var progress = 0.0
-    var pass = 1               // 2 while the corrective (size-fitting) encode runs
+    var pass = 1               // 2+ while a corrective (size-fitting) encode runs
     var result: Video.Output?
+    var resultTarget: Int?     // the target `result` was fitted to, if any
     var errorText: String?
     @ObservationIgnored private var job: Task<Void, Never>?
     @ObservationIgnored private var startedAt: Date?
@@ -264,10 +265,11 @@ final class VideoModel {
                 self.progress = max(self.progress, min(1, p))
             }
         }
-        let onCorrectivePass: @Sendable () -> Void = {
+        resultTarget = target
+        let onCorrectivePass: @Sendable (Int) -> Void = { n in
             Task { @MainActor in
                 guard gen == self.generation else { return }
-                self.pass = 2
+                self.pass = n
                 self.progress = 0
                 self.startedAt = Date()
             }
@@ -735,17 +737,26 @@ struct VideoView: View {
                         .font(.system(size: 10)).foregroundStyle(.tertiary)
                 }
                 if p.hitFloor {
-                    Text("설정된 하한까지 줄여도 목표 용량에 못 미칩니다. 더 낮은 프리셋이나 값 직접 입력을 쓰세요.")
+                    Text("프리셋 하한으로는 목표보다 큽니다. 변환하면 비트레이트·해상도·FPS를 더 낮춰 목표에 맞춥니다.")
                         .font(.system(size: 10)).foregroundStyle(.orange)
                 }
                 if let r = model.result {
+                    let over = model.resultTarget.map { r.bytes > $0 } ?? false
                     Divider().opacity(0.5)
                     HStack {
-                        Text("실제 결과").font(.system(size: 12, weight: .semibold)).foregroundStyle(.green)
+                        Text("실제 결과").font(.system(size: 12, weight: .semibold))
                         Spacer()
                         Text(Core.formatBytes(r.bytes))
                             .font(.system(size: 13, weight: .bold).monospacedDigit())
-                            .foregroundStyle(.green)
+                    }
+                    .foregroundStyle(over ? .orange : .green)
+                    if r.width > 0 {
+                        Text("\(r.width)×\(r.height)").font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    if over {
+                        Text("가장 낮은 설정까지 줄여도 목표 용량보다 큽니다. 목표를 늘리거나 영상을 잘라 주세요.")
+                            .font(.system(size: 10)).foregroundStyle(.orange)
                     }
                 }
             } else {
@@ -774,7 +785,7 @@ struct VideoView: View {
                 ProgressView(value: model.progress).progressViewStyle(.linear)
                     .animation(.linear(duration: 0.15), value: model.progress)
                 HStack {
-                    Text((model.pass == 2 ? "용량 조정 중 · " : "")
+                    Text((model.pass >= 2 ? "용량 맞추는 중 (\(model.pass)차) · " : "")
                          + "\(Int(model.progress * 100))%"
                          + (model.etaText.isEmpty ? "" : " · \(model.etaText)"))
                         .font(.system(size: 11, weight: .medium).monospacedDigit())
