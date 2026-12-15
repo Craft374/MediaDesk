@@ -848,6 +848,44 @@ enum Core {
         return out as Data
     }
 
+    /// The edit tab's "용량 줄이기": PNG untouched if it already fits; otherwise
+    /// binary-search scale like `fitToBytes`, as JPEG when opaque and as PNG when
+    /// any pixel is transparent (JPEG would turn erased areas black).
+    static func fitImageToBytes(_ image: CGImage, targetBytes: Int, fields: [MetaField]) -> Encoded? {
+        func enc(_ scale: Double, png: Bool) -> Encoded? {
+            let long = max(1, Int((Double(max(image.width, image.height)) * scale).rounded()))
+            guard let d = encodeWithMetadata(resized(image, longSide: long), wantPNG: png, fields: fields),
+                  let (w, h) = dimensions(ofImageData: d) else { return nil }
+            return Encoded(data: d, width: w, height: h, uti: (png ? UTType.png : UTType.jpeg).identifier)
+        }
+        guard let full = enc(1, png: true) else { return nil }
+        if full.byteSize <= targetBytes { return full }
+        let png = hasTransparency(image)
+        if !png, let j = enc(1, png: false), j.byteSize <= targetBytes { return j }
+
+        var lo = 0.02, hi = 1.0
+        var best: Encoded?
+        for _ in 0..<8 {
+            let mid = (lo + hi) / 2
+            guard let e = enc(mid, png: png) else { break }
+            if e.byteSize <= targetBytes { best = e; lo = mid } else { hi = mid }
+        }
+        return best ?? enc(0.02, png: png)
+    }
+
+    static func hasTransparency(_ image: CGImage) -> Bool {
+        if [.none, .noneSkipLast, .noneSkipFirst].contains(image.alphaInfo) { return false }
+        let w = image.width, h = image.height
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let p = ctx.data else { return true }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let px = p.bindMemory(to: UInt8.self, capacity: w * h * 4)
+        for i in stride(from: 3, to: w * h * 4, by: 4) where px[i] < 255 { return true }
+        return false
+    }
+
     // MARK: - Mode 5: video (planning only)
     //
     // Everything here is plain arithmetic on value types so `build.sh --test`

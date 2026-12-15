@@ -194,6 +194,12 @@ final class EditModel {
     var meta: [Core.MetaField] = []
     var stripMetadata = false
 
+    // 용량 줄이기 (save only)
+    var shrinkOnSave = false
+    var targetMB = 2.0
+    var targetDraft = "2"
+    var saving = false
+
     // Transient
     var loading = false
     var status: String?
@@ -589,24 +595,56 @@ final class EditModel {
     }
 
     func copyImage() {
-        guard let data = exportPNG() else { status = "이미지를 만들지 못했습니다."; return }
-        let item = NSPasteboardItem()
-        item.setData(data, forType: .png)
-        NSPasteboard.general.clearContents()
-        guard NSPasteboard.general.writeObjects([item]) else {
-            status = "클립보드에 복사하지 못했습니다."
-            return
+        shrunk { e in
+            let item = NSPasteboardItem()
+            item.setData(e.data, forType: NSPasteboard.PasteboardType(e.uti))
+            NSPasteboard.general.clearContents()
+            guard NSPasteboard.general.writeObjects([item]) else {
+                self.status = "클립보드에 복사하지 못했습니다."
+                return
+            }
+            self.toast = "클립보드에 복사됨 · \(self.sizeLabel(e))"
+            self.fadeToast(self.toast)
         }
-        status = nil
-        toast = "클립보드에 복사됨 · \(Int(canvasSize.width)) × \(Int(canvasSize.height))"
-        fadeToast(toast)
     }
 
     func saveImage() {
-        guard let data = exportPNG() else { status = "이미지를 만들지 못했습니다."; return }
         let base = (sourceName as NSString).deletingPathExtension
-        Panels.save(data, name: "\(base.isEmpty ? "edited" : base)_edit.png", uti: UTType.png.identifier) { ok in
-            if ok { self.toast = "저장 완료"; self.fadeToast(self.toast) }
+        let name = "\(base.isEmpty ? "edited" : base)_edit"
+        shrunk { e in
+            let ext = e.uti == UTType.png.identifier ? "png" : "jpg"
+            Panels.save(e.data, name: "\(name).\(ext)", uti: e.uti) { ok in
+                guard ok else { return }
+                self.toast = "저장 완료 · \(self.sizeLabel(e))"
+                self.fadeToast(self.toast)
+            }
+        }
+    }
+
+    private func sizeLabel(_ e: Core.Encoded) -> String {
+        "\(e.width) × \(e.height)" + (shrinkOnSave ? " · \(Core.formatBytes(e.byteSize))" : "")
+    }
+
+    /// The image as save/copy should hand it out: plain PNG, or — with
+    /// 용량 줄이기 on — fitted to the target off the main thread.
+    private func shrunk(_ done: @escaping (Core.Encoded) -> Void) {
+        guard shrinkOnSave else {
+            guard let data = exportPNG() else { status = "이미지를 만들지 못했습니다."; return }
+            status = nil
+            return done(Core.Encoded(data: data, width: Int(canvasSize.width), height: Int(canvasSize.height),
+                                     uti: UTType.png.identifier))
+        }
+        guard !saving, let img = renderComposite() else { return }
+        let target = Int(targetMB * 1_000_000), fields = stripMetadata ? [] : meta
+        saving = true
+        status = nil
+        Task {
+            let e = await Task.detached(priority: .userInitiated) {
+                Core.fitImageToBytes(img, targetBytes: target, fields: fields)
+            }.value
+            saving = false
+            guard let e else { status = "이미지를 만들지 못했습니다."; return }
+            done(e)
         }
     }
 
@@ -819,6 +857,7 @@ struct EditView: View {
                     contextSection
                     layersSection
                     historySection
+                    shrinkSection
                     metadataSection
                 }
                 .padding(.bottom, 8)
@@ -1078,6 +1117,39 @@ struct EditView: View {
         .card(12)
     }
 
+    private var shrinkSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("저장·복사 시 용량 줄이기", isOn: $model.shrinkOnSave)
+                .font(.system(size: 12, weight: .semibold))
+                .toggleStyle(.checkbox)
+            HStack(spacing: 6) {
+                Text("목표 용량").font(.system(size: 11)).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                TextField("", text: $model.targetDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .frame(width: 60)
+                    .onSubmit { commitTarget() }
+                Text("MB").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+            }
+            .disabled(!model.shrinkOnSave)
+            Text("목표보다 크면 해상도를 줄여 맞춥니다. 투명한 부분이 없으면 JPG, 있으면 PNG가 됩니다.")
+                .font(.system(size: 10)).foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .card(12)
+    }
+
+    private func commitTarget() {
+        if let v = Double(model.targetDraft.trimmingCharacters(in: .whitespaces)), v >= 0.05, v <= 500 {
+            model.targetMB = v
+        }
+        model.targetDraft = model.targetMB == model.targetMB.rounded()
+            ? "\(Int(model.targetMB))" : "\(model.targetMB)"
+    }
+
     private var actionBar: some View {
         VStack(spacing: 8) {
             if let s = model.status, model.tool != .crop {
@@ -1085,14 +1157,17 @@ struct EditView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(spacing: 8) {
-                Button { model.copyImage() } label: {
+                Button { commitTarget(); model.copyImage() } label: {
                     Label("이미지 복사", systemImage: "doc.on.doc").frame(maxWidth: .infinity)
                 }
                 .keyboardShortcut("c", modifiers: .command)
-                Button { model.saveImage() } label: {
-                    Label("저장", systemImage: "square.and.arrow.down").frame(maxWidth: .infinity)
+                .disabled(model.saving)
+                Button { commitTarget(); model.saveImage() } label: {
+                    Label(model.saving ? "줄이는 중…" : "저장", systemImage: "square.and.arrow.down")
+                        .frame(maxWidth: .infinity)
                 }
                 .keyboardShortcut("s", modifiers: .command)
+                .disabled(model.saving)
                 .buttonStyle(.borderedProminent)
             }
             .controlSize(.large)
