@@ -449,6 +449,35 @@ do {
           guardN < 50 && tiny.videoBitrate == 100_000 && tiny.height == 270 && tiny.fps == 15
           && tiny.audioBitrate == 64_000)
 
+    // Audio
+    check("audio files go to the 소리 tab, not the video tab",
+          Core.isSupportedAudio(URL(fileURLWithPath: "/x/a.mp3")) && Core.isSupportedAudio(URL(fileURLWithPath: "/x/a.WAV"))
+          && !Core.isSupportedVideo(URL(fileURLWithPath: "/x/a.mp3")) && !Core.isSupportedAudio(URL(fileURLWithPath: "/x/a.mp4")))
+    check("audio ladder: stereo high, mono 44.1k, then lower rates, clamped to the rung",
+          Core.audioFormat(bitrate: 500_000, stereo: true) == .init(sampleRate: 44_100, channels: 2, bitrate: 256_000)
+          && Core.audioFormat(bitrate: 50_000, stereo: true) == .init(sampleRate: 44_100, channels: 1, bitrate: 50_000)
+          && Core.audioFormat(bitrate: 20_000, stereo: true) == .init(sampleRate: 24_000, channels: 1, bitrate: 20_000)
+          && Core.audioFormat(bitrate: 1_000, stereo: true) == .init(sampleRate: 8_000, channels: 1, bitrate: 8_000)
+          && Core.audioFormat(bitrate: 128_000, stereo: false).channels == 1)
+    let fit3 = Core.audioFormat(targetBytes: 3_000_000, duration: 180, stereo: true)
+    check("audio target: estimate lands under 3 MB for 3 min",
+          Core.estimateAudioBytes(fit3, duration: 180) <= 3_000_000 && fit3.bitrate >= 120_000)
+    var af = Core.audioFormat(bitrate: 256_000, stereo: true), afN = 0, alwaysDown = true
+    while let n = Core.shrinkAudioFormat(af, measuredBytes: 10_000_000, targetBytes: 1, stereo: true), afN < 50 {
+        alwaysDown = alwaysDown && n.bitrate < af.bitrate; af = n; afN += 1
+    }
+    check("audio shrink always goes down, ends at the 8k bottom", alwaysDown && afN < 50 && af.bitrate == 8_000)
+    check("kept ranges: crop keeps the selection, cut keeps both sides",
+          Core.keptRanges(duration: 10, start: 2, end: 5, cutSelection: false) == [2...5]
+          && Core.keptRanges(duration: 10, start: 2, end: 5, cutSelection: true) == [0...2, 5...10]
+          && Core.keptRanges(duration: 10, start: 0, end: 5, cutSelection: true) == [5...10])
+    let lv: [Float] = [-10, -60, -60, -60, -60, -10, -60, -10]   // 0.1 s windows
+    let spans = Core.silentSpans(levels: lv, window: 0.1, threshold: -45, minLength: 0.3, pad: 0.05)
+    check("silence: long quiet runs only, padded", spans.count == 1
+          && abs(spans[0].lowerBound - 0.15) < 1e-9 && abs(spans[0].upperBound - 0.45) < 1e-9)
+    check("subtract splits a range around a cut and drops slivers",
+          Core.subtract([0...10], [2...3, 9.99...12]) == [0...2, 3...9.99])
+
     check("timecode formats mm:ss.t",
           Core.formatTimecode(0) == "0:00.0" && Core.formatTimecode(75.4) == "1:15.4")
 }

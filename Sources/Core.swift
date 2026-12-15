@@ -1108,7 +1108,8 @@ enum Core {
     static func isSupportedVideo(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         guard !ext.isEmpty, let t = UTType(filenameExtension: ext) else { return false }
-        return t.conforms(to: .movie) || t.conforms(to: .audiovisualContent)
+        // public.audio is audiovisual content too — mp3/wav belong to the 소리 tab.
+        return (t.conforms(to: .movie) || t.conforms(to: .audiovisualContent)) && !t.conforms(to: .audio)
     }
 
     /// Source facts, filled by the AVFoundation probe. Bitrates are bits/sec.
@@ -1345,6 +1346,98 @@ enum Core {
                          estimatedBytes: estimateVideoBytes(videoBitrate: spec.videoBitrate,
                                                             audioBitrate: ab, duration: dur),
                          stepsApplied: [], hitFloor: false)
+    }
+
+    // MARK: - Mode 7: audio (planning only)
+    //
+    // Output is always AAC in .m4a: AVFoundation has no MP3 encoder. Audio.swift
+    // does the I/O; the numbers and the cut list are decided here.
+
+    static func isSupportedAudio(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        guard !ext.isEmpty, let t = UTType(filenameExtension: ext) else { return false }
+        return t.conforms(to: .audio)
+    }
+
+    struct AudioFormat: Equatable {
+        var sampleRate: Double
+        var channels: Int
+        var bitrate: Int
+        var label: String {
+            String(format: "%gkHz · ", sampleRate / 1000)
+                + (channels == 1 ? "모노" : "스테레오") + " · \(bitrate / 1000)kbps"
+        }
+    }
+
+    /// The best AAC-LC format at or under `bitrate`. Each rung's range is what
+    /// the macOS encoder accepts for that rate/channel count — outside it the
+    /// writer fails with "Cannot Encode Media". The ranges are contiguous, so
+    /// a lower request never returns a higher bitrate (except below 8k).
+    static func audioFormat(bitrate: Int, stereo: Bool) -> AudioFormat {
+        let ladder: [(rate: Double, ch: Int, lo: Int, hi: Int)] =
+            (stereo ? [(44_100, 2, 64_000, 256_000)] : [])
+            + [(44_100, 1, 32_000, stereo ? 64_000 : 256_000),
+               (24_000, 1, 16_000, 32_000), (16_000, 1, 12_000, 16_000), (8_000, 1, 8_000, 12_000)]
+        let r = ladder.first { bitrate >= $0.lo } ?? ladder[ladder.count - 1]
+        return AudioFormat(sampleRate: r.rate, channels: r.ch, bitrate: min(r.hi, max(r.lo, bitrate)))
+    }
+
+    /// Bitrate that lands `duration` seconds under `targetBytes`, leaving ~4%
+    /// for the m4a container and AAC priming frames.
+    static func audioFormat(targetBytes: Int, duration: Double, stereo: Bool) -> AudioFormat {
+        audioFormat(bitrate: Int(Double(targetBytes) * 8 / max(duration, 0.01) * 0.96), stereo: stereo)
+    }
+
+    static func estimateAudioBytes(_ f: AudioFormat, duration: Double) -> Int {
+        Int(Double(f.bitrate) * duration / 8 * 1.02) + 4_000
+    }
+
+    /// Next encode after one measured `measuredBytes`; nil once at the bottom.
+    static func shrinkAudioFormat(_ f: AudioFormat, measuredBytes: Int, targetBytes: Int,
+                                  stereo: Bool) -> AudioFormat? {
+        guard measuredBytes > targetBytes, measuredBytes > 0 else { return nil }
+        let next = audioFormat(bitrate: Int(Double(f.bitrate) * Double(targetBytes) / Double(measuredBytes) * 0.95),
+                               stereo: stereo)
+        return next.bitrate < f.bitrate ? next : nil
+    }
+
+    /// The selection kept (crop) or removed (cut out of the middle).
+    static func keptRanges(duration: Double, start: Double, end: Double,
+                           cutSelection: Bool) -> [ClosedRange<Double>] {
+        let s = max(0, min(start, duration)), e = max(s, min(end, duration))
+        let ranges = cutSelection ? [0...s, e...duration] : [s...e]
+        return ranges.filter { $0.upperBound - $0.lowerBound >= 0.02 }
+    }
+
+    /// Runs of `levels` (peak dBFS per `window` seconds) below `threshold`
+    /// lasting at least `minLength`, each shrunk by `pad` per side so the
+    /// sound around a cut keeps its attack and tail.
+    static func silentSpans(levels: [Float], window: Double, threshold: Float,
+                            minLength: Double, pad: Double) -> [ClosedRange<Double>] {
+        var spans: [ClosedRange<Double>] = []
+        var runStart: Int?
+        for i in 0...levels.count {
+            let quiet = i < levels.count && levels[i] < threshold
+            if quiet, runStart == nil { runStart = i }
+            if !quiet, let s = runStart {
+                runStart = nil
+                let a = Double(s) * window + pad, b = Double(i) * window - pad
+                if Double(i - s) * window >= minLength, b > a { spans.append(a...b) }
+            }
+        }
+        return spans
+    }
+
+    /// `keep` minus every `cut`; slivers under 20 ms are dropped.
+    static func subtract(_ keep: [ClosedRange<Double>], _ cuts: [ClosedRange<Double>]) -> [ClosedRange<Double>] {
+        var out = keep
+        for c in cuts {
+            out = out.flatMap { r -> [ClosedRange<Double>] in
+                guard c.upperBound > r.lowerBound, c.lowerBound < r.upperBound else { return [r] }
+                return [r.lowerBound...max(r.lowerBound, c.lowerBound), min(r.upperBound, c.upperBound)...r.upperBound]
+            }
+        }
+        return out.filter { $0.upperBound - $0.lowerBound >= 0.02 }
     }
 
     static func formatTimecode(_ seconds: Double) -> String {

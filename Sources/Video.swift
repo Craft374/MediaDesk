@@ -82,7 +82,7 @@ enum Video {
     // MARK: Transcode
 
     /// Fresh directory per call — never reused, so nothing is ever deleted.
-    private static func workDir() throws -> URL {
+    static func workDir() throws -> URL {
         let d = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("imgmgr-video/\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)

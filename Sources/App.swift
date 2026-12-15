@@ -42,7 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 // MARK: - Shell
 
 enum Mode: String, CaseIterable, Identifiable {
-    case merge, organize, resize, edit, video, emoticon
+    case merge, organize, resize, edit, video, audio, emoticon
     var id: Self { self }
     var title: String {
         switch self {
@@ -51,6 +51,7 @@ enum Mode: String, CaseIterable, Identifiable {
         case .resize: return "리사이즈"
         case .edit: return "편집"
         case .video: return "영상"
+        case .audio: return "소리"
         case .emoticon: return "이모티콘"
         }
     }
@@ -64,6 +65,7 @@ struct RootView: View {
     @State private var resizeModel = ResizeModel()
     @State private var editModel = EditModel()
     @State private var videoModel = VideoModel()
+    @State private var audioModel = AudioModel()
 
     /// A merge/organize run keeps going while you work in another tab; this is
     /// the only thing that tells you so.
@@ -99,7 +101,7 @@ struct RootView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 540)
+                .frame(width: 600)
             }
             .padding(.horizontal, 16)
             .padding(.top, 13)
@@ -114,6 +116,7 @@ struct RootView: View {
                 case .resize:   ResizeView(model: resizeModel)
                 case .edit:     EditView(model: editModel)
                 case .video:    VideoView(model: videoModel)
+                case .audio:    AudioView(model: audioModel)
                 case .emoticon: EmoticonView()
                 }
             }
