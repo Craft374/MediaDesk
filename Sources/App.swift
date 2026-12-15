@@ -14,6 +14,9 @@ struct MediaDeskApp: App {
         .windowResizability(.contentMinSize)
         .defaultSize(width: 960, height: 680)
         .commands { CommandGroup(replacing: .newItem) {} }
+
+        Window("메모 · 태그 관리", id: EmoticonManager.windowID) { EmoticonManager() }
+            .defaultSize(width: 760, height: 720)
     }
 }
 

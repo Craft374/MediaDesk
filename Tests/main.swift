@@ -458,6 +458,19 @@ do {
     let both = Core.emoticonPacks(in: [e, lib])
     check("emoticon packs from two roots: name order, clashing name gets (1), folders kept apart",
           both.map(\.name) == ["a", "a (1)", "b", "c"] && both[1].folder.path.hasSuffix("emo-lib/a"))
+    check("emoticon search: every word, case and spaces ignored, NFD file names match",
+          Core.emoticonMatches("귀엽 DA", ["귀 엽다..!", "da"]) && Core.emoticonMatches("", ["x"])
+          && Core.emoticonMatches("한", ["\u{1112}\u{1161}\u{11AB}.png"])
+          && !Core.emoticonMatches("귀엽 고양", ["귀엽다"]))
+    check("emoticon search: a word doesn't match across two fields",
+          !Core.emoticonMatches("ab", ["xa", "by"]) && Core.emoticonMatches("#슬", ["#슬픔"]))
+    let tagged = Core.editTags(["a": ["슬픔"], "b": ["기쁨", "슬픔"]], ids: ["a", "c"], add: ["우울", "슬픔"])
+    check("bulk tags: added once after existing ones, untouched ids kept",
+          tagged == ["a": ["슬픔", "우울"], "b": ["기쁨", "슬픔"], "c": ["우울", "슬픔"]])
+    check("bulk tags: removing the last tag drops the entry",
+          Core.editTags(tagged, ids: ["a", "b"], remove: ["슬픔", "우울"]) == ["b": ["기쁨"], "c": ["우울", "슬픔"]])
+    check("tags: comma-separated, # and spaces trimmed, NFC, no repeats",
+          Core.parseTags(" 슬픔, #우울 ,,슬픔,\u{1112}\u{1161}\u{11AB} ") == ["슬픔", "우울", "한"])
     check("unique name counts up past taken ones",
           Core.uniqueName("x", taken: ["x", "x (1)"]) == "x (2)" && Core.uniqueName("y", taken: ["x"]) == "y")
 
@@ -512,6 +525,71 @@ do {
     check("shrunk emoticon: every frame and its delay kept",
           ss.map(CGImageSourceGetCount) == 3 && abs((delay ?? 0) - 0.2) < 0.01)
     check("shrunk emoticon: never upscales", Core.shrunkEmoticon(gifURL, maxSide: 200) == nil)
+
+    // Zips: export → import round trip, with a Korean name.
+    check("pack name: Windows-unsafe characters, trailing dots, device names",
+          Core.packName("a*b?c<d>|\"e\\f.. ", fallback: "f") == "a b c d   e f"
+          && Core.packName("CON", fallback: "f") == "f" && Core.packName("nul.txt", fallback: "f") == "f"
+          && Core.packName("\u{1112}\u{1161}\u{11AB}", fallback: "f") == "한")
+    let gifBytes = try! Data(contentsOf: gifURL)
+    let z = dir("zip-src")
+    for rel in ["팩 하나/1.gif", "팩 하나/2.gif", "deep/x/둘/1.gif", "loose.gif", "__MACOSX/팩 하나/._1.gif", "둘/note.txt"] {
+        let u = z.appendingPathComponent(rel)
+        try! fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! gifBytes.write(to: u)
+    }
+    write(z, "팩 하나/fake.png", "not an image")
+    try! fm.createSymbolicLink(at: z.appendingPathComponent("팩 하나/link.gif"), withDestinationURL: gifURL)
+    let plan = Core.zipPacks(in: z, rootName: "묶음")
+    check("zip packs: folder per pack, loose files under the zip's name, junk skipped",
+          plan.map(\.name) == ["둘", "묶음", "팩 하나"]
+          && plan.map { $0.files.map(\.lastPathComponent) } == [["1.gif"], ["loose.gif"], ["1.gif", "2.gif"]])
+
+    let out = root.appendingPathComponent("packs.zip")
+    let memo = Core.EmoticonMeta(note: "메모\n둘째 줄", tags: ["슬픔", "우울"])
+    try! Core.exportEmoticonZip([(name: "팩 하나", files: [gifURL]), (name: "빈 팩", files: [])],
+                                meta: [gifURL: memo], to: out)
+    let lib2 = dir("zip-lib")
+    try! fm.createDirectory(at: lib2.appendingPathComponent("팩 하나"), withIntermediateDirectories: true)
+    let got = try! Core.importEmoticonZip(out, into: lib2, taken: [])
+    check("zip round trip: pack comes back, clashing name gets (1), empty pack left out",
+          got.map(\.name) == ["팩 하나 (1)"] && got.first?.count == 1
+          && fm.fileExists(atPath: lib2.appendingPathComponent("팩 하나 (1)/anim.gif").path))
+    check("zip round trip: memo and tags come back under the renamed pack's ID",
+          got.first?.meta == ["팩 하나 (1)/anim.gif": memo])
+    let clash = root.appendingPathComponent("clash.zip")
+    try! Core.exportEmoticonZip([(name: "a:b", files: [gifURL]), (name: "a b", files: [gifURL]), (name: "Foo", files: [gifURL])], to: clash)
+    try! fm.createDirectory(at: lib2.appendingPathComponent("foo"), withIntermediateDirectories: true)
+    check("zip names: packs that clean up alike stay apart, a case-only clash with the library gets (1)",
+          (try? Core.importEmoticonZip(clash, into: lib2, taken: []))?.map(\.name) == ["a b", "a b (1)", "Foo (1)"])
+    check("zip with no images is refused",
+          (try? Core.importEmoticonZip(write(root, "bad.zip", "nope"), into: lib2, taken: [])) == nil)
+}
+
+// Edit tab "용량 줄이기": opaque → JPEG under target, transparent → PNG under target.
+do {
+    let d = dir("fit-image")
+    let src = d.appendingPathComponent("noise.png")
+    makeImage(src, 1200, 800, .png)
+    let opaque = Core.thumbnail(src, maxPixel: 1200)!
+    check("opaque image has no transparency", !Core.hasTransparency(opaque))
+    let fullPNG = Core.fitImageToBytes(opaque, targetBytes: .max, fields: [])!
+    check("fits already -> lossless PNG at full size",
+          fullPNG.uti == UTType.png.identifier && fullPNG.width == 1200)
+    let target = fullPNG.byteSize / 20
+    let j = Core.fitImageToBytes(opaque, targetBytes: target, fields: [])!
+    check("opaque shrinks to JPEG under target", j.uti == UTType.jpeg.identifier && j.byteSize <= target)
+
+    let ctx = CGContext(data: nil, width: 1200, height: 800, bitsPerComponent: 8, bytesPerRow: 0,
+                        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.draw(opaque, in: CGRect(x: 0, y: 0, width: 1200, height: 800))
+    ctx.clear(CGRect(x: 0, y: 0, width: 40, height: 40))
+    let clear = ctx.makeImage()!
+    check("erased corner counts as transparency", Core.hasTransparency(clear))
+    let p = Core.fitImageToBytes(clear, targetBytes: target, fields: [])!
+    check("transparent shrinks as PNG under target", p.uti == UTType.png.identifier && p.byteSize <= target)
+    check("shrunk keeps aspect ratio", abs(Double(p.width) / Double(p.height) - 1.5) < 0.02)
 }
 
 print("\nall tests passed")

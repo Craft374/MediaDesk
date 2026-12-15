@@ -22,6 +22,8 @@ final class ArcaconImporter {
     private(set) var status = ""
     private(set) var progress: Double?
     private(set) var results: [String] = []
+    /// The arca.live page view is shown only while it's what is running.
+    private(set) var usesWeb = false
     @ObservationIgnored private var task: Task<Void, Never>?
 
     enum ImportError: LocalizedError {
@@ -40,6 +42,7 @@ final class ArcaconImporter {
         task?.cancel()
         results = []
         running = true
+        usesWeb = true
         task = Task {
             var taken = taken.union(Self.folderNames(root))
             for (n, page) in pages.enumerated() {
@@ -56,6 +59,37 @@ final class ArcaconImporter {
             }
             running = false
             progress = nil
+            status = Task.isCancelled ? "취소됨" : "끝났습니다."
+        }
+    }
+
+    /// Zips are for people without an arca.live account: each pack inside goes
+    /// into `root`, the same way a downloaded pack does.
+    func importZips(_ zips: [URL], root: URL, taken: Set<String>, added: @escaping (String) -> Void) {
+        task?.cancel()
+        results = []
+        running = true
+        usesWeb = false
+        progress = nil
+        task = Task {
+            var taken = taken
+            for zip in zips {
+                if Task.isCancelled { break }
+                status = "\(zip.lastPathComponent) 푸는 중…"
+                let t = taken
+                do {
+                    let packs = try await Task.detached { try Core.importEmoticonZip(zip, into: root, taken: t) }.value
+                    for p in packs {
+                        taken.insert(p.name)
+                        EmoticonStore.shared.merge(p.meta) // before `added` reloads and starts OCR
+                        added(p.name)
+                        results.append("\(p.name): \(p.count)개 추가")
+                    }
+                } catch {
+                    results.append("\(zip.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+            running = false
             status = Task.isCancelled ? "취소됨" : "끝났습니다."
         }
     }
@@ -199,7 +233,7 @@ struct ArcaconImportSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("아카콘 추가").font(.system(size: 15, weight: .semibold))
-            Text("아카콘 주소를 붙여 넣으세요. 여러 개면 줄을 바꿔서 넣으면 됩니다.")
+            Text("아카콘 주소를 붙여 넣으세요. 여러 개면 줄을 바꿔서 넣으면 됩니다.\n아카라이브 계정이 없으면 받은 ZIP 파일로 가져올 수 있습니다.")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
             TextField("https://arca.live/e/12345", text: $text, axis: .vertical)
                 .lineLimit(3...6)
@@ -211,7 +245,7 @@ struct ArcaconImportSheet: View {
                     if let p = importer.progress { ProgressView(value: p) }
                 }
             }
-            if importer.running {
+            if importer.running && importer.usesWeb {
                 WebViewHost(webView: importer.webView)
                     .frame(height: 300)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -220,6 +254,8 @@ struct ArcaconImportSheet: View {
             }
             ForEach(importer.results, id: \.self) { Text($0).font(.system(size: 12)) }
             HStack {
+                Button("ZIP 파일로 가져오기…", action: pickZips)
+                    .disabled(importer.running)
                 Spacer()
                 Button(importer.running ? "취소" : "닫기") {
                     importer.cancel()
@@ -240,6 +276,15 @@ struct ArcaconImportSheet: View {
             if let s = NSPasteboard.general.string(forType: .string), !Core.arcaconPages(s).isEmpty { text = s }
         }
         .onDisappear { importer.cancel() }
+    }
+
+    private func pickZips() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.zip]
+        panel.allowsMultipleSelection = true
+        panel.message = "가져올 이모티콘 ZIP 파일을 고르세요."
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        importer.importZips(panel.urls, root: root, taken: taken, added: added)
     }
 }
 

@@ -2,6 +2,7 @@ import Foundation
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
+import Vision
 
 /// Pure logic. No SwiftUI, no AppKit — so `build.sh --test` can compile this
 /// file alone into a CLI and assert against real temp directories.
@@ -290,6 +291,69 @@ enum Core {
         Array(([id] + list.filter { $0 != id }).prefix(cap))
     }
 
+    /// Every word of `query` appears in one of `fields`, ignoring case and
+    /// spaces (OCR spaces Korean unevenly). NFC on both sides: file names from
+    /// disk come decomposed, typed text composed.
+    static func emoticonMatches(_ query: String, _ fields: [String]) -> Bool {
+        func norm(_ s: String) -> String { s.precomposedStringWithCanonicalMapping.lowercased() }
+        let words = norm(query).split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return true }
+        let hay = fields.map { norm($0).filter { !$0.isWhitespace } }
+        return words.allSatisfy { w in hay.contains { $0.contains(w) } }
+    }
+
+    /// Tags of `ids` with `add` put on (after the ones already there) and
+    /// `remove` taken off; an emoticon left with no tags drops out of the map.
+    static func editTags(_ all: [String: [String]], ids: Set<String>,
+                         add: [String] = [], remove: [String] = []) -> [String: [String]] {
+        var out = all
+        for id in ids {
+            let cur = all[id] ?? []
+            let next = (cur + add.filter { !cur.contains($0) }).filter { !remove.contains($0) }
+            out[id] = next.isEmpty ? nil : next
+        }
+        return out
+    }
+
+    /// "슬픔, #우울 ,슬픔" → ["슬픔", "우울"]: comma-separated, "#" and spaces
+    /// trimmed, composed Hangul, no empties or repeats.
+    static func parseTags(_ text: String) -> [String] {
+        var seen = Set<String>()
+        return text.precomposedStringWithCanonicalMapping.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "#"))) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    /// Text drawn in the image, Korean and English, for searching. Animations
+    /// often start blank, so their middle frame is read too.
+    static func recognizedText(_ url: URL) -> String {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return "" }
+        var seen = Set<String>()
+        return Set([0, CGImageSourceGetCount(src) / 2]).sorted()
+            .compactMap { CGImageSourceCreateImageAtIndex(src, $0, nil) }
+            .flatMap(recognizedLines).filter { seen.insert($0).inserted }.joined(separator: " ")
+    }
+
+    /// Drawn on white and at least 512 px first: arca.live emoticons are small
+    /// and transparent, and Vision reads transparent as black.
+    private static func recognizedLines(_ img: CGImage) -> [String] {
+        let k = max(1, 512 / Double(max(img.width, img.height)))
+        let w = Int(Double(img.width) * k), h = Int(Double(img.height) * k)
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return [] }
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.interpolationQuality = .high
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let flat = ctx.makeImage() else { return [] }
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .accurate
+        req.recognitionLanguages = ["ko-KR", "en-US"]
+        try? VNImageRequestHandler(cgImage: flat).perform([req])
+        return (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+    }
+
     // MARK: - Arcacon import (arca.live)
 
     /// `arca.live/e/<number>` in any form a user might paste → canonical page URL.
@@ -321,13 +385,161 @@ enum Core {
         return u
     }
 
-    /// The page title as a folder name: no "/" or ":", no leading ".", not empty.
+    /// A title as a folder name that also works on Windows (packs travel as zips):
+    /// no `/ \ : * ? " < > |` or control characters, no leading dot, no trailing
+    /// dot, not a reserved device name, composed (NFC) Hangul, not empty.
     static func packName(_ title: String, fallback: String) -> String {
-        var s = title.replacingOccurrences(of: "/", with: " ").replacingOccurrences(of: ":", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let bad = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
+        var s = String(String.UnicodeScalarView(title.precomposedStringWithCanonicalMapping.unicodeScalars
+            .map { bad.contains($0) ? " " : $0 })).trimmingCharacters(in: .whitespacesAndNewlines)
         while s.hasPrefix(".") { s.removeFirst() }
+        s = String(s.prefix(80))
+        while s.hasSuffix(".") || s.hasSuffix(" ") { s.removeLast() }
         s = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        return s.isEmpty ? fallback : String(s.prefix(80))
+        let device = s.split(separator: ".").first.map { $0.trimmingCharacters(in: .whitespaces).uppercased() } ?? ""
+        let reserved = ["CON", "PRN", "AUX", "NUL"] + (1...9).flatMap { ["COM\($0)", "LPT\($0)"] }
+        return s.isEmpty || reserved.contains(device) ? fallback : s
+    }
+
+    // MARK: - Emoticon zips
+    //
+    // For people without an arca.live account: packs go out as `<pack>/<file>`
+    // zips and come back in from any zip of images. ditto ships with macOS.
+
+    enum ZipError: LocalizedError {
+        case noImages, ditto(String)
+        var errorDescription: String? {
+            switch self {
+            case .noImages: return "ZIP 안에 이모티콘 이미지가 없습니다."
+            case .ditto(let s): return "ZIP을 처리하지 못했습니다. \(s)"
+            }
+        }
+    }
+
+    /// What an unzipped folder holds: every folder with images directly in it is
+    /// a pack named after that folder; loose images at the top are one pack named
+    /// `rootName`. Only regular files that really are images (no symlinks,
+    /// nothing hidden, no `__MACOSX`). Packs by name, files in Finder order.
+    static func zipPacks(in dir: URL, rootName: String) -> [(name: String, files: [URL])] {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        guard let e = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: Array(keys),
+                                                     options: .skipsHiddenFiles) else { return [] }
+        let base = dir.standardizedFileURL.resolvingSymlinksInPath().path
+        var groups: [String: [URL]] = [:]
+        for case let u as URL in e {
+            if u.lastPathComponent == "__MACOSX" { e.skipDescendants(); continue }
+            guard let v = try? u.resourceValues(forKeys: keys), v.isRegularFile == true, v.isSymbolicLink != true,
+                  isSupportedImage(u), CGImageSourceCreateWithURL(u as CFURL, nil).flatMap(CGImageSourceGetType) != nil
+            else { continue }
+            groups[u.deletingLastPathComponent().resolvingSymlinksInPath().path, default: []].append(u)
+        }
+        func finder(_ a: String, _ b: String) -> Bool { a.localizedStandardCompare(b) == .orderedAscending }
+        return groups.map { parent, files in
+            (parent == base ? rootName : URL(fileURLWithPath: parent).lastPathComponent,
+             files.sorted { finder($0.lastPathComponent, $1.lastPathComponent) })
+        }
+        .sorted { finder($0.name, $1.name) }
+    }
+
+    /// Unzips into a fresh temp folder, then copies each pack into `root` under a
+    /// name not in `taken` (nor already in `root`). Nothing in `root` is
+    /// overwritten; a pack is staged whole before it's copied in.
+    /// Memo and tags of one emoticon, as they travel in a zip's `zipMetaFile`
+    /// keyed "<pack folder>/<file>".
+    struct EmoticonMeta: Codable, Equatable {
+        var note: String?
+        var tags: [String]?
+    }
+    static let zipMetaFile = "memo-tags.json"
+
+    /// Also hands back each pack's memo and tags (from the zip's `zipMetaFile`,
+    /// if any) keyed by the emoticon's new ID, ready for the store.
+    static func importEmoticonZip(_ zip: URL, into root: URL, taken: Set<String>) throws
+        -> [(name: String, count: Int, meta: [String: EmoticonMeta])] {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("MediaDesk-zip/\(UUID().uuidString)")
+        let unpacked = work.appendingPathComponent("in")
+        try fm.createDirectory(at: unpacked, withIntermediateDirectories: true)
+        try ditto(["-x", "-k", zip.path, unpacked.path])
+        // From someone else's zip: unreadable means none, and tags are re-cleaned.
+        let meta = ((try? Data(contentsOf: unpacked.appendingPathComponent(zipMetaFile)))
+            .flatMap { try? JSONDecoder().decode([String: EmoticonMeta].self, from: $0) } ?? [:])
+            .mapValues { EmoticonMeta(note: $0.note, tags: $0.tags.map { parseTags($0.joined(separator: ",")) }) }
+        let packs = zipPacks(in: unpacked, rootName: zip.deletingPathExtension().lastPathComponent)
+        guard !packs.isEmpty else { throw ZipError.noImages }
+        var taken = taken.union((try? fm.contentsOfDirectory(atPath: root.path)) ?? [])
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        var added: [(String, Int, [String: EmoticonMeta])] = []
+        for p in packs {
+            let base = packName(p.name, fallback: "이모티콘")
+            var name = uniqueName(base, taken: taken)
+            // `taken` is case-sensitive, the disk isn't: "Foo" must not land on "foo".
+            while fm.fileExists(atPath: root.appendingPathComponent(name).path) {
+                taken.insert(name)
+                name = uniqueName(base, taken: taken)
+            }
+            let staged = work.appendingPathComponent("out/\(name)")
+            try fm.createDirectory(at: staged, withIntermediateDirectories: true)
+            for f in p.files { try fm.copyItem(at: f, to: staged.appendingPathComponent(f.lastPathComponent)) }
+            try fm.copyItem(at: staged, to: root.appendingPathComponent(name))
+            taken.insert(name)
+            var m: [String: EmoticonMeta] = [:]
+            for f in p.files {
+                if let x = meta["\(p.name)/\(f.lastPathComponent)"] { m[emoticonID(pack: name, file: f)] = x }
+            }
+            added.append((name, p.files.count, m))
+        }
+        return added
+    }
+
+    /// `<pack>/<file>` for each pack into `out`, only the files given (so hidden
+    /// ones stay out), plus `zipMetaFile` for files that have a memo or tags.
+    /// Writes over `out`: the save panel already asked.
+    static func exportEmoticonZip(_ packs: [(name: String, files: [URL])], meta: [URL: EmoticonMeta] = [:],
+                                  to out: URL) throws {
+        var written: [String: EmoticonMeta] = [:]
+        let fm = FileManager.default
+        let stage = fm.temporaryDirectory.appendingPathComponent("MediaDesk-zip/\(UUID().uuidString)")
+        var used = Set<String>()
+        for p in packs where !p.files.isEmpty {
+            // Two names can clean up to the same folder ("a:b", "a b", or "A" and "a"); keep them apart.
+            let base = packName(p.name, fallback: "이모티콘")
+            var name = uniqueName(base, taken: used)
+            while fm.fileExists(atPath: stage.appendingPathComponent(name).path) {
+                used.insert(name)
+                name = uniqueName(base, taken: used)
+            }
+            used.insert(name)
+            let dir = stage.appendingPathComponent(name)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            for f in p.files {
+                try fm.copyItem(at: f, to: dir.appendingPathComponent(f.lastPathComponent))
+                written["\(name)/\(f.lastPathComponent)"] = meta[f]
+            }
+        }
+        guard fm.fileExists(atPath: stage.path) else { throw ZipError.noImages }
+        if !written.isEmpty {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try enc.encode(written).write(to: stage.appendingPathComponent(zipMetaFile), options: .withoutOverwriting)
+        }
+        // No resource forks / xattrs: a Windows unzip would show them as junk `._` files.
+        try ditto(["-c", "-k", "--norsrc", "--noextattr", "--noacl", "--noqtn", stage.path, out.path])
+    }
+
+    private static func ditto(_ args: [String]) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        p.arguments = args
+        let err = Pipe()
+        p.standardError = err
+        p.standardOutput = FileHandle.nullDevice
+        try p.run()
+        let msg = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else {
+            throw ZipError.ditto(msg.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
     }
 
     /// The image shrunk so its long side is `maxSide`, every frame of a GIF kept
